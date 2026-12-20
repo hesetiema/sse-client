@@ -6,9 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Resume-point hygiene, and the second channel a freshly opened page needs. The theme is
-the one thing a client can still get wrong after it has a cursor: a cursor the server
-cannot match.
+## [0.2.1] — 2026-12-20
+
+Safer resume points, and a way for a freshly opened page to replay a run from the start.
 
 ### Added
 
@@ -26,9 +26,13 @@ cannot match.
 - `createJoinClient()` / `deriveJoinUrl()` / `JOIN_START_OFFSET`: a read-only `GET` replay of
   a run from its first event, for a new tab or a reload. It sends no `Last-Event-ID`, does not
   reconnect past the end, and resolves `done` with the tail id to hand to `setResumePoint`.
-- README: a server-contract section covering what `Last-Event-ID` needs to be trustworthy —
-  unique ids, persist-before-send, disconnect ≠ cancel, the read-only join route, and the
-  snapshot semantics `hooks.gap` assumes.
+- README: a "What the server must do" section — unique ids, store before sending,
+  disconnect ≠ cancel, the read-only replay route, and snapshot semantics.
+- `createSharedSSEClient` (renamed from `useSharedSSEClient`), plus `once()`, `restart()`,
+  `setResumePoint()` and `onGap()` on the shared handle.
+- `onGap()` on `SSEClient`, `createSharedSSEClient`, `createMultiTabSSE`, `useSSE` and
+  `useSharedSSE` (plus `onResume()` on `useSSE` / `useSharedSSE` and `once()` on
+  `createMultiTabSSE`).
 
 ### Changed
 
@@ -36,11 +40,32 @@ cannot match.
   and counting it) instead of installing it and breaking the next connection.
 - A resume point restored from storage through the same check: a poisoned
   `sessionStorage` entry is dropped rather than reused on every reconnect.
+- Documentation rewritten to be shorter and task-oriented: install, quick start, a
+  "which API" table, recipes (401 refresh, gap recovery, high-frequency data, token
+  streams), then the reference. The data-pipeline overview was removed as out of scope.
+
+### Deprecated
+
+- `acquireSSEClient`: use `createSharedSSEClient` instead — it manages listener cleanup on
+  `release()` and covers both fixed and changing subscriptions.
+- `useSharedSSEClient`: renamed to `createSharedSSEClient` to avoid confusion with Vue
+  composables.
+- `onSuspectGap`: renamed to `onGap` to match `hooks.gap`.
+- `useSSE({ shared })`: use `useSharedSSE` when sharing connections across Vue components.
+
+### Fixed
+
+- `createMultiTabSSE` now reads the grouped `resume.from` option into `lastEventId`,
+  derives its default channel name via `deriveShareKey` (`url`, `method`, `body`, `events`,
+  `resume.dedupe`) so tabs with different POST bodies on the same URL do not collide, and
+  clears `resumeHandlers` on `close()`.
+- `deriveResumeKey` now shares deterministic key serialization with `deriveShareKey`
+  (sorting object keys and resolving `body` factories).
 
 ## [0.2.0] — 2026-10-27
 
-The release that makes the option list readable — six groups instead of 38 top-level
-fields — and turns the sharing helpers into things you import on purpose.
+Options grouped into six sections instead of 38 top-level fields; sharing helpers moved
+to explicit entry points.
 
 ### Added
 
@@ -109,8 +134,7 @@ fields — and turns the sharing helpers into things you import on purpose.
 
 ## [0.1.4] — 2026-10-27
 
-The release that turns "the connection came back" into "we know how much of the stream
-we still have".
+Reconnects now report whether any events were missed.
 
 ### Added
 
@@ -185,6 +209,8 @@ we still have".
   `Last-Event-ID` resume, idle watchdog, scheduled rotation, pluggable retry policy and
   the optional Vue 3 entry point.
 
+[Unreleased]: https://github.com/hesetiema/sse-client/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/hesetiema/sse-client/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hesetiema/sse-client/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/hesetiema/sse-client/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/hesetiema/sse-client/compare/v0.1.2...v0.1.3
