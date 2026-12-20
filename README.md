@@ -422,11 +422,27 @@ interface SSEMessage<T = unknown> {
 `SSEGapInfo` is `{ reason, lastId, attempt }`; `SSEResumeInfo` is
 `{ lastId, firstId, skipped, continuous, attempt }` (explained below).
 
-### Migrating from 0.1
+### Migrating from 0.2
 
-Flat options (`body`, `idleTimeout`, `onStatus`, …) still work for one more minor version;
-a grouped option wins if both are set. `flags` and `onOverflow` were removed: put query
-parameters in `url`, and watch `dropped` or `hooks.gap` with `reason: "drop"`.
+0.3.0 removed the deprecated flat options and helpers: only the grouped shape remains.
+Connection behaviour itself is unchanged.
+
+| Removed | Use instead |
+| --- | --- |
+| `method`, `body`, `headers`, `credentials`, `fetch` | `request: { method, body, headers, credentials, fetch }` |
+| `resumeFrom`, `persistKey`, `persistStorage` | `resume: { from, persist, storage }` |
+| `idleTimeout`, `rotateInterval`, `rotateMode`, `rotateTimeout` | `stream: { idleTimeout, rotate: { interval, mode, timeout } }` |
+| `pauseWhenHidden`, `endSignal`, `events`, `reconnectOnEnd`, `strictContentType` | the matching key under `stream` |
+| `maxRetry`, `retryBaseDelay`, `retryMaxDelay`, `stableAfter` | `retry: { max, baseDelay, maxDelay, stableAfter }` |
+| `maxBufferSize`, `overflowPolicy`, `yieldEvery` | `limits: { maxBufferSize, overflowPolicy, yieldEvery }` |
+| `onOpen`, `onMessage`, `onStatus`, `onError`, `onClose`, `onResume`, `onHandlerError` | the matching key under `hooks` |
+| `onSuspectGap` | `hooks: { gap }` or `client.onGap()` |
+| `acquireSSEClient`, `SharedSSEHandle` | `createSharedSSEClient`, `SharedSSEClientHandle` |
+| `useSharedSSEClient` | `createSharedSSEClient` (plain) or `useSharedSSE()` (Vue) |
+| `useSSE({ shared })` | `useSharedSSE()` |
+
+Upgrading straight from 0.1? `flags` and `onOverflow` were already removed in 0.2: put
+query parameters in `url`, and watch `dropped` or `hooks.gap` with `reason: "drop"`.
 
 ## Not losing events: gap vs resume
 

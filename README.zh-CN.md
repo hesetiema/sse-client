@@ -409,11 +409,26 @@ interface SSEMessage<T = unknown> {
 `SSEGapInfo` 为 `{ reason, lastId, attempt }`；`SSEResumeInfo` 为
 `{ lastId, firstId, skipped, continuous, attempt }`（含义见下文）。
 
-### 从 0.1 迁移
+### 从 0.2 迁移
 
-扁平写法（`body`、`idleTimeout`、`onStatus` 等）在下一个次版本前仍可用；同时设置时以分组写法为准。
-`flags` 和 `onOverflow` 已移除：查询参数直接写进 `url`；超长消息请看 `dropped` 或
-`reason: "drop"` 的 `hooks.gap`。
+0.3.0 移除了已弃用的扁平选项与旧辅助 API，只保留分组写法；连接行为本身没有变化。
+
+| 已移除 | 改用 |
+| --- | --- |
+| `method`、`body`、`headers`、`credentials`、`fetch` | `request: { method, body, headers, credentials, fetch }` |
+| `resumeFrom`、`persistKey`、`persistStorage` | `resume: { from, persist, storage }` |
+| `idleTimeout`、`rotateInterval`、`rotateMode`、`rotateTimeout` | `stream: { idleTimeout, rotate: { interval, mode, timeout } }` |
+| `pauseWhenHidden`、`endSignal`、`events`、`reconnectOnEnd`、`strictContentType` | 移到 `stream` 下的同名字段 |
+| `maxRetry`、`retryBaseDelay`、`retryMaxDelay`、`stableAfter` | `retry: { max, baseDelay, maxDelay, stableAfter }` |
+| `maxBufferSize`、`overflowPolicy`、`yieldEvery` | `limits: { maxBufferSize, overflowPolicy, yieldEvery }` |
+| `onOpen`、`onMessage`、`onStatus`、`onError`、`onClose`、`onResume`、`onHandlerError` | 移到 `hooks` 下的同名字段 |
+| `onSuspectGap` | `hooks: { gap }` 或 `client.onGap()` |
+| `acquireSSEClient`、`SharedSSEHandle` | `createSharedSSEClient`、`SharedSSEClientHandle` |
+| `useSharedSSEClient` | `createSharedSSEClient`（原生）或 `useSharedSSE()`（Vue） |
+| `useSSE({ shared })` | `useSharedSSE()` |
+
+从 0.1 直接升级？`flags` 和 `onOverflow` 在 0.2 已移除：查询参数直接写进 `url`；
+超长消息请看 `dropped` 或 `reason: "drop"` 的 `hooks.gap`。
 
 ## 不丢事件：gap 与 resume
 

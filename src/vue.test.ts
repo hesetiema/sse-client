@@ -182,6 +182,46 @@ describe("useSSE", () => {
     expect(clientB.closed).toBe(false);
     viewB.dispose();
   });
+
+  it("exposes errors on the ref, forwards them to hooks.error and clears them on start()", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(new Response("nope", { status: 401 }))),
+    );
+
+    const errors: [string, number][] = [];
+    const view = useSSE({
+      url: "/s",
+      hooks: { error: (err, attempt) => errors.push([err.kind, attempt]) },
+    });
+
+    await vi.waitFor(() => expect(view.error.value).not.toBeNull());
+    expect(view.error.value?.kind).toBe("http");
+    expect(view.error.value?.status).toBe(401);
+    expect(errors).toEqual([["http", 1]]);
+
+    view.start();
+    expect(view.error.value).toBeNull();
+
+    view.dispose();
+  });
+
+  it("defers the first request when immediate is false", async () => {
+    const fetchMock = vi.fn((_url: string, init: RequestInit) =>
+      Promise.resolve(hangingResponse(init)),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const view = useSSE({ url: "/s", immediate: false });
+    await nextTick();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(view.status.value).toBe("idle");
+
+    view.start();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    view.dispose();
+  });
 });
 
 describe("useSharedSSE", () => {
@@ -323,6 +363,43 @@ describe("useSharedSSE", () => {
     view.on("X", () => {})();
   });
 
+  it("exposes connection errors from the shared client on the error ref", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(new Response("nope", { status: 401 }))),
+    );
+
+    const view = useSharedSSE({
+      subscription: () => ({ url: "/s" }),
+    });
+
+    await vi.waitFor(() => expect(view.error.value).not.toBeNull());
+    expect(view.error.value?.status).toBe(401);
+
+    view.dispose();
+  });
+
+  it("start() respects a closed gate and does not configure the handle", async () => {
+    const fetchMock = vi.fn((_url: string, init: RequestInit) =>
+      Promise.resolve(hangingResponse(init)),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const ready = ref(false);
+    const view = useSharedSSE({
+      when: () => ready.value,
+      subscription: () => ({ url: "/s" }),
+    });
+
+    view.start();
+    await nextTick();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(view.key.value).toBeNull();
+    expect(view.client).toBeNull();
+
+    view.dispose();
+  });
+
   it("useSSE supports onGap, onResume, restart, and user hook chaining", async () => {
     const fetchMock = vi
       .fn()
@@ -369,3 +446,4 @@ describe("useSharedSSE", () => {
     view.on("X", () => {})();
   });
 });
+
