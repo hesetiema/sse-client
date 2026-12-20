@@ -3,6 +3,7 @@ import { SSEClient } from "./client";
 import {
   acquireSSEClient,
   closeAllSharedSSEClients,
+  createSharedSSEClient,
   deriveShareKey,
   getSharedSSEClientCount,
   useSharedSSEClient,
@@ -340,6 +341,28 @@ describe("useSharedSSEClient", () => {
     handle.configure({ url: "/s" });
     dispatch(handle.client, "A", "again");
     expect(received).toEqual(["again"]);
+    handle.release();
+  });
+
+  it("createSharedSSEClient supports once, onGap, restart and setResumePoint", () => {
+    const handle = createSharedSSEClient({ create: idleClient });
+    const received: unknown[] = [];
+    handle.once("A", (data) => received.push(data));
+
+    handle.configure({ url: "/s", body: { floor: "F1" } });
+    // Switch before the event arrives: once() must follow the subscription.
+    handle.configure({ url: "/s", body: { floor: "F2" } });
+    dispatch(handle.client, "A", 1);
+    dispatch(handle.client, "A", 2);
+    expect(received).toEqual([1]);
+
+    const setResumeSpy = vi.spyOn(handle.client!, "setResumePoint");
+    const restartSpy = vi.spyOn(handle.client!, "restart").mockImplementation(() => handle.client!);
+    handle.setResumePoint("99");
+    handle.restart();
+    expect(setResumeSpy).toHaveBeenCalledWith("99");
+    expect(restartSpy).toHaveBeenCalledTimes(1);
+
     handle.release();
   });
 });

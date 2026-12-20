@@ -41,7 +41,12 @@ export type { JoinClientOptions, JoinHandle, JoinOptions } from "./join.js";
 // Shared connections. The registry helpers behind them (`getSharedSSEClients`,
 // `getSharedSSEClientCount`, `closeAllSharedSSEClients`) live on the testing
 // entry: they exist for tests and teardown, not for application code.
-export { acquireSSEClient, deriveShareKey, useSharedSSEClient } from "./share.js";
+export {
+  acquireSSEClient,
+  createSharedSSEClient,
+  deriveShareKey,
+  useSharedSSEClient,
+} from "./share.js";
 export type {
   SharedSSEClientConfig,
   SharedSSEClientHandle,

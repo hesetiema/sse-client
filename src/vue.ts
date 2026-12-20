@@ -2,14 +2,23 @@ import { ref, shallowRef, watchEffect, type Ref, type ShallowRef } from "vue";
 import { SSEClient, type SSEClientOptions } from "./client.js";
 import type { SSEError } from "./errors.js";
 import { normalizeOptions } from "./options.js";
-import { useSharedSSEClient, type SharedSSEClientConfig } from "./share.js";
-import type { SSEEventMap, SSEMessage, SSEStatus, Unsubscribe } from "./types.js";
+import { createSharedSSEClient, type SharedSSEClientConfig } from "./share.js";
+import type {
+  SSEEventMap,
+  SSEGapInfo,
+  SSEMessage,
+  SSEResumeInfo,
+  SSEStatus,
+  Unsubscribe,
+} from "./types.js";
 
 /** Options for `useSSE`. */
 export interface UseSSEOptions extends SSEClientOptions {
   /** Connect immediately, defaults to true. */
   immediate?: boolean;
   /**
+   * @deprecated Use `useSharedSSE` when sharing connections across components.
+   *
    * Share the connection with every other consumer of the same subscription
    * instead of opening one per component. `true` derives the key from the
    * options (see `deriveShareKey`); pass an object to control the key or the
@@ -50,6 +59,10 @@ export interface UseSSEReturn<E extends object = SSEEventMap> {
   restart: () => void;
   /** Subscribe to an event name; the subscription lives until `dispose()`. */
   on: SSEClient<E>["on"];
+  /** Subscribe to gap reports; cleaned up on `dispose()`. */
+  onGap: (handler: (info: SSEGapInfo) => void) => Unsubscribe;
+  /** Subscribe to resume reports; cleaned up on `dispose()`. */
+  onResume: (handler: (info: SSEResumeInfo) => void) => Unsubscribe;
   /**
    * Unsubscribe everything this composable registered and close (or release) the
    * connection. Idempotent.
@@ -143,6 +156,8 @@ export function useSSE<E extends object = SSEEventMap>(
 
   const on: SSEClient<E>["on"] = ((event: string, handler: (...args: unknown[]) => void) =>
     track(client.on(event as never, handler as never))) as SSEClient<E>["on"];
+  const onGap = (handler: (info: SSEGapInfo) => void) => track(client.onGap(handler));
+  const onResume = (handler: (info: SSEResumeInfo) => void) => track(client.onResume(handler));
 
   const start = () => {
     error.value = null;
@@ -200,6 +215,8 @@ export function useSSE<E extends object = SSEEventMap>(
     stop,
     restart,
     on,
+    onGap,
+    onResume,
     dispose,
   };
 }
@@ -232,7 +249,7 @@ function useSharedSSEImpl<E extends object>(
   let disposed = false;
   let client: SSEClient<E> | null = null;
 
-  const handle = useSharedSSEClient<E>(config);
+  const handle = createSharedSSEClient<E>(config);
 
   // Registered on the handle, which re-attaches them when the subscription moves;
   // `handle.release()` removes them, so they need no bookkeeping here.
@@ -293,6 +310,8 @@ function useSharedSSEImpl<E extends object>(
     track(
       handle.on(event, handler as (data: unknown, message: SSEMessage) => void),
     )) as SSEClient<E>["on"];
+  const onGap = (handler: (info: SSEGapInfo) => void) => track(handle.onGap(handler));
+  const onResume = (handler: (info: SSEResumeInfo) => void) => track(handle.onResume(handler));
 
   let stopGate: (() => void) | null = null;
   const dispose = () => {
@@ -339,6 +358,8 @@ function useSharedSSEImpl<E extends object>(
     stop,
     restart,
     on,
+    onGap,
+    onResume,
     dispose,
   };
 }
@@ -368,6 +389,10 @@ export interface UseSharedSSEReturn<E extends object = SSEEventMap> {
   /** Live client, `null` before the first `configure` or after `stop()`. */
   readonly client: SSEClient<E> | null;
   on: SSEClient<E>["on"];
+  /** Subscribe to gap reports; survives subscription switches and cleans up on `dispose()`. */
+  onGap: (handler: (info: SSEGapInfo) => void) => Unsubscribe;
+  /** Subscribe to resume reports; survives subscription switches and cleans up on `dispose()`. */
+  onResume: (handler: (info: SSEResumeInfo) => void) => Unsubscribe;
   /**
    * Point at a subscription manually; `null` stops consuming. The `subscription`
    * getter wins on its next change.
@@ -406,7 +431,7 @@ export function useSharedSSE<E extends object = SSEEventMap>(
   options: UseSharedSSEOptions = {},
 ): UseSharedSSEReturn<E> {
   const { subscription, when, ...config } = options;
-  const handle = useSharedSSEClient<E>(config);
+  const handle = createSharedSSEClient<E>(config);
 
   const status = ref<SSEStatus>(handle.status);
   const lastEvent = shallowRef<SSEMessage | null>(null);
@@ -457,6 +482,8 @@ export function useSharedSSE<E extends object = SSEEventMap>(
     track(
       handle.on(event, handler as (data: unknown, message: SSEMessage) => void),
     )) as SSEClient<E>["on"];
+  const onGap = (handler: (info: SSEGapInfo) => void) => track(handle.onGap(handler));
+  const onResume = (handler: (info: SSEResumeInfo) => void) => track(handle.onResume(handler));
 
   let stopSubscription: (() => void) | null = null;
   if (subscription || when) {
@@ -524,6 +551,8 @@ export function useSharedSSE<E extends object = SSEEventMap>(
       return handle.client;
     },
     on,
+    onGap,
+    onResume,
     configure,
     start,
     stop,

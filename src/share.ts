@@ -1,6 +1,6 @@
 import { SSEClient, type SSEClientOptions } from "./client.js";
 import type { SSEError } from "./errors.js";
-import { hashKey } from "./hash.js";
+import { hashKey, stringifyForKey } from "./hash.js";
 import { normalizeOptions } from "./options.js";
 import type {
   SSECloseReason,
@@ -12,7 +12,10 @@ import type {
   Unsubscribe,
 } from "./types.js";
 
-/** Handle for a shared connection. */
+/**
+ * @deprecated Returned by the deprecated `acquireSSEClient`; use
+ * `SharedSSEClientHandle` with `useSharedSSEClient` instead.
+ */
 export interface SharedSSEHandle<E extends object = SSEEventMap> {
   client: SSEClient<E>;
   /** Release one reference; the connection closes when the last reference is released. */
@@ -46,28 +49,6 @@ interface KeyOptions {
    */
   sortArrays?: boolean;
 }
-
-/** Deterministic serialization: object keys sorted, JSON-encodable values only. */
-const stringifyForKey = (value: unknown, sortArrays: boolean): string => {
-  if (value === null || value === undefined) {
-    return String(value);
-  }
-  if (typeof value !== "object") {
-    return JSON.stringify(value) ?? String(value);
-  }
-  if (Array.isArray(value)) {
-    const parts = value.map((item) => stringifyForKey(item, sortArrays));
-    if (sortArrays) {
-      parts.sort();
-    }
-    return `[${parts.join(",")}]`;
-  }
-  const record = value as Record<string, unknown>;
-  const fields = Object.keys(record)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${stringifyForKey(record[key], sortArrays)}`);
-  return `{${fields.join(",")}}`;
-};
 
 /**
  * Derive a stable share key from the subscription itself, so two callers that
@@ -174,21 +155,13 @@ function once(fn: () => void): () => void {
 }
 
 /**
+ * @deprecated Use `useSharedSSEClient` instead: it manages listener cleanup on
+ * `release()` and supports `grace` and subscription switching.
+ *
  * Share a connection by key, using reference counting.
  *
- * When several components consume the same subscription they should not open one
- * connection each: HTTP/1.1 allows only six per origin, so push channels can
- * starve regular requests, and the server would receive duplicate subscriptions.
- *
- * ```ts
- * const { client, release } = acquireSSEClient("alarm", () => new SSEClient({ url, request: { body } }));
- * onScopeDispose(release);
- * ```
- *
  * The options of the first caller win; later calls with the same key reuse that
- * connection and ignore their own options. For subscriptions that change over
- * time (filters, floors, tenants), use `useSharedSSEClient` instead: it can move
- * a consumer to another connection without touching its peers.
+ * connection and ignore their own options.
  */
 export function acquireSSEClient<E extends object = SSEEventMap>(
   key: string,
@@ -273,10 +246,23 @@ export interface SharedSSEClientHandle<E extends object = SSEEventMap> {
   configure: (options?: SSEClientOptions) => string | null;
   /** Stop consuming: release the reference and drop listeners until the next `configure`. */
   close: () => void;
+  /** Reconnect the current connection while keeping `lastEventId`. */
+  restart: () => void;
+  /** Replace the resume point used by the next connection on the current client. */
+  setResumePoint: (id: string) => void;
   /** Return the reference for good; idempotent. */
   release: () => void;
   /** Subscribe to one event name. Works before `configure`. */
   on: {
+    <K extends Extract<keyof E, string>>(
+      event: K,
+      handler: (data: E[K], message: SSEMessage) => void,
+    ): Unsubscribe;
+    (event: "*", handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
+    (event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
+  };
+  /** Subscribe to one event name for a single delivery. Survives subscription switches until fired. */
+  once: {
     <K extends Extract<keyof E, string>>(
       event: K,
       handler: (data: E[K], message: SSEMessage) => void,
@@ -294,8 +280,10 @@ export interface SharedSSEClientHandle<E extends object = SSEEventMap> {
    * subscription. Bound here rather than on `client`: the handle replaces its client
    * on every `configure()`, and a listener left on the old one would go silent.
    */
+  onGap: (handler: (info: SSEGapInfo) => void) => Unsubscribe;
+  /** @deprecated Renamed to `onGap` to match `hooks.gap`. */
   onSuspectGap: (handler: (info: SSEGapInfo) => void) => Unsubscribe;
-  /** Resume verification from the current client (see `onSuspectGap`). */
+  /** Resume verification from the current client (see `onGap`). */
   onResume: (handler: (info: SSEResumeInfo) => void) => Unsubscribe;
 }
 
@@ -304,7 +292,7 @@ export interface SharedSSEClientHandle<E extends object = SSEEventMap> {
  * subscriptions over its lifetime. Nothing connects until `configure` is called,
  * so listeners can be registered first — the usual order in component setup.
  */
-export function useSharedSSEClient<E extends object = SSEEventMap>(
+export function createSharedSSEClient<E extends object = SSEEventMap>(
   config: SharedSSEClientConfig = {},
 ): SharedSSEClientHandle<E> {
   const grace = Math.max(0, config.grace ?? 0);
@@ -407,6 +395,17 @@ export function useSharedSSEClient<E extends object = SSEEventMap>(
   const on = (event: string, handler: (data: unknown, message: SSEMessage) => void) =>
     listen((client) => client.on(event, handler));
 
+  const onceEvent = (event: string, handler: (data: unknown, message: SSEMessage) => void) => {
+    const off = on(event, (data, message) => {
+      off();
+      handler(data, message);
+    });
+    return off;
+  };
+
+  const onGap = (handler: (info: SSEGapInfo) => void) =>
+    listen((client) => (client.onGap ? client.onGap(handler) : client.onSuspectGap(handler)));
+
   return {
     get key() {
       return entry?.key ?? null;
@@ -422,14 +421,25 @@ export function useSharedSSEClient<E extends object = SSEEventMap>(
     },
     configure,
     close,
+    restart: () => {
+      currentClient()?.restart();
+    },
+    setResumePoint: (id: string) => {
+      currentClient()?.setResumePoint(id);
+    },
     release,
     on: on as unknown as SharedSSEClientHandle<E>["on"],
+    once: onceEvent as unknown as SharedSSEClientHandle<E>["once"],
     onMessage: (handler) => listen((client) => client.onMessage(handler)),
     onStatus: (handler) => listen((client) => client.onStatus(handler)),
     onError: (handler) => listen((client) => client.onError(handler)),
     onOpen: (handler) => listen((client) => client.onOpen(handler)),
     onClose: (handler) => listen((client) => client.onClose(handler)),
-    onSuspectGap: (handler) => listen((client) => client.onSuspectGap(handler)),
+    onGap,
+    onSuspectGap: onGap,
     onResume: (handler) => listen((client) => client.onResume(handler)),
   };
 }
+
+/** @deprecated Renamed to `createSharedSSEClient` to avoid confusion with Vue composables. */
+export const useSharedSSEClient = createSharedSSEClient;

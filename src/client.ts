@@ -61,7 +61,7 @@ const PERSIST_THROTTLE = 1000;
  * - Resumes with `Last-Event-ID`
  * - Routes events by name to multiple subscribers, so one connection serves many components
  * - Idle watchdog, proactive rotation, offline/background suspension, shared
- *   connections (see `acquireSSEClient`)
+ *   connections (see `createSharedSSEClient`)
  */
 export class SSEClient<E extends object = SSEEventMap> {
   /** Grouped options, flattened once by `normalizeOptions`. */
@@ -376,9 +376,14 @@ export class SSEClient<E extends object = SSEEventMap> {
     return subscribe(this.closeHandlers, handler);
   }
 
-  /** Subscribe to "the stream may have skipped data" reports (see `onSuspectGap`). */
-  onSuspectGap(handler: (info: SSEGapInfo) => void): Unsubscribe {
+  /** Subscribe to "the stream may have skipped data" reports (same as `hooks.gap`). */
+  onGap(handler: (info: SSEGapInfo) => void): Unsubscribe {
     return subscribe(this.gapHandlers, handler);
+  }
+
+  /** @deprecated Renamed to `onGap` to match `hooks.gap`. */
+  onSuspectGap(handler: (info: SSEGapInfo) => void): Unsubscribe {
+    return this.onGap(handler);
   }
 
   /** Subscribe to resume verification reports (see `onResume`). */
