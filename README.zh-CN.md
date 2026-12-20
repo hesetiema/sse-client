@@ -240,7 +240,7 @@ new SSEClient({
 | `resume.from` | — | 第一次请求使用的 `Last-Event-ID` |
 | `resume.persist` | — | 跨刷新保存续传位点。`true` 自动生成存储 key，字符串则直接作为 key。每秒最多写一次 |
 | `resume.storage` | `sessionStorage` | `persist` 的存储位置；`null` 表示禁用 |
-| `resume.dedupe` | `false` | 丢弃已投递过 id 的事件。逐字输出的流建议开启；“只关心最新值”的流不必开 |
+| `resume.dedupe` | `false` | 丢弃已投递过 id 的事件（防止重连时服务端重发最后一条导致重复）。逐字输出或日志流建议开启；“只关心最新值”的流不必开（记录 id 会占内存） |
 | **`retry`** | | 传函数 `(ctx) => 毫秒 \| false` 时，下面几项不再生效 |
 | `retry.max` | `Infinity` | 最大重试次数 |
 | `retry.baseDelay` | `1000` | 首次重试延迟（ms） |
@@ -276,7 +276,7 @@ new SSEClient({
 | `close()` | 断开并停止重连 |
 | `restart()` | 重连，保留 `lastEventId` |
 | `setResumePoint(id)` | 设置**下一次**连接使用的 `Last-Event-ID` |
-| `fanout()` | 扇出视图：`on()`、`latest(event)`、`latestAll()`、`count()`、`dispose()` |
+| `fanout()` | 一条 `"*"` 监听转发给多个消费者，并记住每个事件的最新值，晚挂载的组件无需干等即可渲染（不留历史）：`on()`、`latest(event)`、`latestAll()`、`count()`、`dispose()` |
 | `use(plugin)` | 立即执行 `plugin(client)`；若返回函数，则在 `close()` 时执行 |
 
 ### 错误
@@ -316,8 +316,8 @@ onScopeDispose(() => sse.release());
 | `release()` | 彻底释放 |
 
 切换后 `sse.client` 可能换成另一个实例——每次现取，不要缓存；`onGap` / `onResume`
-也要注册在句柄上，而不是 client 上。配置项：`grace`（无人使用后保留连接的毫秒数，默认 0）、
-`keyOf`（默认 `deriveShareKey`）、`create`。
+也要注册在句柄上，而不是 client 上。配置项：`grace`（最后一个使用方 `close()` 后保留连接的毫秒数，
+避免路由切换时刚断又马上重连，默认 0；切 key 时不生效）、`keyOf`（默认 `deriveShareKey`）、`create`。
 
 `deriveShareKey(options)` 根据 `url`、`method`、`body`（函数会先调用）、`events` 和
 `resume.dedupe` 生成稳定的 key。对象的键会排序，数组按集合比较。
@@ -352,9 +352,10 @@ sse.on("IOT", apply);                     // 每个标签页都会收到，总�
 sse.onRole((role) => console.log(role));  // pending | leader | follower | solo
 ```
 
-由一个标签页（leader）建连，并把消息转发给其他标签页。leader 关闭后，另一个标签页从它最后
-看到的 id 接管，并报告 `reason: "promote"` 的 gap。载荷必须可被结构化克隆（JSON 没问题）。
-`channel` 可覆盖默认频道名（默认通过 `deriveShareKey` 生成）。
+各标签页竞争同一把 Web Lock（`navigator.locks`）：抢到的 leader 建连，并通过
+`BroadcastChannel` 把消息转发给其他标签页。leader 关闭后，下一个标签页从它最后看到的 id 接管，
+并报告 `reason: "promote"` 的 gap；环境缺少任一 API 时各自建连（`solo`）。载荷必须可被结构化克隆
+（JSON 没问题）。`channel` 可覆盖默认频道名（默认通过 `deriveShareKey` 生成）。
 
 ### 从头回放一次运行
 

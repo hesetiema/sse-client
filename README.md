@@ -247,7 +247,7 @@ Only `url` is required. Options are grouped by what they affect.
 | `resume.from` | — | `Last-Event-ID` for the first request |
 | `resume.persist` | — | Keep the resume point across reloads. `true` derives a storage key; a string is used as the key. Writes at most once per second |
 | `resume.storage` | `sessionStorage` | Where `persist` writes; `null` disables it |
-| `resume.dedupe` | `false` | Drop events whose id was already delivered. Turn on for token streams; leave off for "latest value" streams |
+| `resume.dedupe` | `false` | Suppress events whose id was already delivered (when a server replays the last event on reconnect). Turn on for token/log streams where a duplicate shows up on screen; leave off for "latest value" streams since it keeps seen ids in memory |
 | **`retry`** | | A function `(ctx) => ms \| false` replaces the knobs below |
 | `retry.max` | `Infinity` | Maximum retries |
 | `retry.baseDelay` | `1000` | First retry delay (ms) |
@@ -284,7 +284,7 @@ refused, see [ids](#ids-must-survive-the-round-trip)), `duplicates` (replays rem
 | `close()` | Disconnect and stop reconnecting |
 | `restart()` | Reconnect, keeping `lastEventId` |
 | `setResumePoint(id)` | Set the `Last-Event-ID` for the **next** connection |
-| `fanout()` | A fan-out view: `on()`, `latest(event)`, `latestAll()`, `count()`, `dispose()` |
+| `fanout()` | Broadcast one `"*"` listener to many consumers and keep the latest value per event so late-mounting components can render immediately (no history): `on()`, `latest(event)`, `latestAll()`, `count()`, `dispose()` |
 | `use(plugin)` | `plugin(client)` runs now; a returned function runs on `close()` |
 
 ### Errors
@@ -324,8 +324,9 @@ onScopeDispose(() => sse.release());
 | `release()` | Final cleanup |
 
 `sse.client` can change after a switch — read it each time instead of caching it, and
-register `onGap` / `onResume` on the handle, not the client. Config: `grace` (ms to
-keep an unused connection, default 0), `keyOf` (default `deriveShareKey`), `create`.
+register `onGap` / `onResume` on the handle, not the client. Config: `grace` (ms to keep
+an unused connection alive after the last `close()` so brief route changes don't reconnect,
+default 0; does not apply to key switches), `keyOf` (default `deriveShareKey`), `create`.
 
 `deriveShareKey(options)` builds a stable key from `url`, `method`, `body` (factories are
 called), `events` and `resume.dedupe`. Object keys are sorted; arrays are compared as sets.
@@ -361,10 +362,12 @@ sse.on("IOT", apply);              // fires in every tab, one connection in tota
 sse.onRole((role) => console.log(role)); // pending | leader | follower | solo
 ```
 
-One tab (the leader) connects and relays messages to the others. When it closes, another
-tab takes over from the last id it saw and reports a gap with `reason: "promote"`.
-Payloads must be structured-cloneable (JSON is). `channel` overrides the default channel
-name (derived with `deriveShareKey`).
+Tabs compete for a Web Lock (`navigator.locks`) so only one tab (the leader) connects
+and relays messages to the others over `BroadcastChannel`. When the leader closes, the
+next tab takes over from the last id it saw and reports a gap with `reason: "promote"`.
+If either API is unavailable, each tab connects on its own (`solo`). Payloads must be
+structured-cloneable (JSON is). `channel` overrides the default channel name (derived
+with `deriveShareKey`).
 
 ### Replaying a run from the start
 
