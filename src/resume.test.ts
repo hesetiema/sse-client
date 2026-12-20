@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SSEClient } from "./client";
-import type { ResumeStorage } from "./resume";
+import { deriveResumeKey, type ResumeStorage } from "./resume";
 
 const encoder = new TextEncoder();
 
@@ -167,5 +167,11 @@ describe("resume point", () => {
     await vi.waitFor(() => expect(client.lastEventId).toBe("9"));
     client.close();
     expect(client.closed).toBe(true);
+  });
+
+  it("deriveResumeKey sorts keys and resolves body factories consistently", () => {
+    const a = deriveResumeKey({ url: "/s", body: { b: 2, a: 1 } });
+    const b = deriveResumeKey({ url: "/s", body: () => ({ a: 1, b: 2 }) });
+    expect(a).toBe(b);
   });
 });

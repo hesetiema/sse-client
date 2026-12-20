@@ -1,4 +1,4 @@
-import { hashKey } from "./hash.js";
+import { hashKey, stringifyForKey } from "./hash.js";
 
 /**
  * The two methods `persistKey` actually needs. `Storage` satisfies it; so does a
@@ -61,14 +61,10 @@ export function writeResumePoint(storage: ResumeStorage | null, key: string, id:
   }
 }
 
-/** Stable storage key for a subscription, used when `persistKey: true`. */
+/** Stable storage key for a subscription, used when `resume.persist` is `true`. */
 export function deriveResumeKey(options: { url: string; method?: string; body?: unknown }): string {
-  let body = "";
-  try {
-    body = JSON.stringify(options.body ?? null) ?? "";
-  } catch {
-    // Circular or otherwise unserializable bodies fall back to a url-only key.
-    body = "";
-  }
+  const rawBody =
+    typeof options.body === "function" ? (options.body as () => unknown)() : options.body;
+  const body = stringifyForKey(rawBody ?? null, true);
   return `${RESUME_KEY_PREFIX}${hashKey(`${options.method ?? "POST"} ${options.url} ${body}`)}`;
 }

@@ -245,4 +245,48 @@ describe("createMultiTabSSE", () => {
     tab.close();
     expect(tab.client).toBeNull();
   });
+
+  it("reads grouped resume.from into lastEventId", () => {
+    const tab = createMultiTabSSE(
+      { url: "/s", autoStart: false, resume: { from: "42" } },
+      { requestLock: null },
+    );
+    opened.push(tab.close);
+    expect(tab.lastEventId).toBe("42");
+  });
+
+  it("derives distinct default channels when subscription body or method differs", () => {
+    const locks = new Map<string, LockRequester>();
+    const lockNames: string[] = [];
+    const requestLock: LockRequester = (name, hold) => {
+      lockNames.push(name);
+      let pool = locks.get(name);
+      if (!pool) {
+        pool = createFakeLocks();
+        locks.set(name, pool);
+      }
+      return pool(name, hold);
+    };
+    const createChannel = (name: string) => new BroadcastChannel(name);
+
+    const floor1 = createMultiTabSSE(
+      { url: "/s", autoStart: false, request: { body: { floor: "F1" } } },
+      { requestLock, createChannel },
+    );
+    const floor2 = createMultiTabSSE(
+      { url: "/s", autoStart: false, request: { body: { floor: "F2" } } },
+      { requestLock, createChannel },
+    );
+    const floor1Peer = createMultiTabSSE(
+      { url: "/s", autoStart: false, request: { body: { floor: "F1" } } },
+      { requestLock, createChannel },
+    );
+    opened.push(floor1.close, floor2.close, floor1Peer.close);
+
+    expect(lockNames[0]).not.toBe(lockNames[1]);
+    expect(lockNames[0]).toBe(lockNames[2]);
+    expect(floor1.role).toBe("leader");
+    expect(floor2.role).toBe("leader");
+    expect(floor1Peer.role).toBe("follower");
+  });
 });

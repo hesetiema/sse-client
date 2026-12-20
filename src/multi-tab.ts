@@ -1,7 +1,7 @@
 import { SSEClient, type SSEClientOptions } from "./client.js";
 import { SSEError, type SSEErrorKind } from "./errors.js";
-import { hashKey } from "./hash.js";
 import { normalizeOptions } from "./options.js";
+import { deriveShareKey } from "./share.js";
 import type {
   SSECloseReason,
   SSEEventMap,
@@ -26,8 +26,9 @@ export type MultiTabRole =
 export interface MultiTabSSEOptions extends SSEClientOptions {
   /**
    * Broadcast channel name. Tabs that use the same name share one connection.
-   * Defaults to a key derived from `url` and `method`: two different
-   * subscriptions in the same browser never meet.
+   * Defaults to a key derived with `deriveShareKey` (`url`, `method`, `body`,
+   * `events`, `resume.dedupe`), so two different subscriptions in the same
+   * browser never collide.
    */
   channel?: string;
 }
@@ -92,6 +93,14 @@ export interface MultiTabSSE<E extends object = SSEEventMap> {
     (event: "*", handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
     (event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
   };
+  once: {
+    <K extends Extract<keyof E, string>>(
+      event: K,
+      handler: (data: E[K], message: SSEMessage) => void,
+    ): Unsubscribe;
+    (event: "*", handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
+    (event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
+  };
   onMessage: (handler: (message: SSEMessage) => void) => Unsubscribe;
   onStatus: (handler: (status: SSEStatus) => void) => Unsubscribe;
   onError: (handler: (error: SSEError, attempt: number) => void) => Unsubscribe;
@@ -101,6 +110,8 @@ export interface MultiTabSSE<E extends object = SSEEventMap> {
    * locally when this tab is promoted. A takeover leaves a window in which no tab
    * was connected, so `reason: "promote"` is worth a snapshot refetch too.
    */
+  onGap: (handler: (info: SSEGapInfo) => void) => Unsubscribe;
+  /** @deprecated Renamed to `onGap` to match `hooks.gap`. */
   onSuspectGap: (handler: (info: SSEGapInfo) => void) => Unsubscribe;
   /**
    * Resume verification, relayed from the tab that owns the connection. A follower
@@ -171,7 +182,7 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
   const eventHandlers = new Map<string, Set<(data: unknown, message: SSEMessage) => void>>();
 
   let status: SSEStatus = "idle";
-  let lastId = options.resumeFrom ?? "";
+  let lastId = resolved.resumeFrom ?? "";
 
   const emitMessage = (message: SSEMessage): void => {
     if (message.id) {
@@ -241,9 +252,7 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
   // Platform pieces
   // ---------------------------------------------------------------------------
 
-  const channelName =
-    channelOption ??
-    `sse-client:${hashKey(`${options.method ?? "POST"} ${options.url}`)}`;
+  const channelName = channelOption ?? `sse-client:${deriveShareKey(rest)}`;
 
   const locks = typeof navigator !== "undefined" ? (navigator.locks ?? null) : null;
   const requestLock =
@@ -457,6 +466,34 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
     becomeSolo();
   }
 
+  const on = (event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe => {
+    let handlers = eventHandlers.get(event);
+    if (!handlers) {
+      handlers = new Set();
+      eventHandlers.set(event, handlers);
+    }
+    const set = handlers;
+    set.add(handler);
+    return () => {
+      set.delete(handler);
+    };
+  };
+
+  const once = (event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe => {
+    const off = on(event, (data, message) => {
+      off();
+      handler(data, message);
+    });
+    return off;
+  };
+
+  const onGap = (handler: (info: SSEGapInfo) => void): Unsubscribe => {
+    gapHandlers.add(handler);
+    return () => {
+      gapHandlers.delete(handler);
+    };
+  };
+
   return {
     get role() {
       return role;
@@ -470,45 +507,45 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
     get client() {
       return client;
     },
-    on: ((event: string, handler: (data: unknown, message: SSEMessage) => void) => {
-      let handlers = eventHandlers.get(event);
-      if (!handlers) {
-        handlers = new Set();
-        eventHandlers.set(event, handlers);
-      }
-      const set = handlers;
-      set.add(handler);
-      return () => {
-        set.delete(handler);
-      };
-    }) as MultiTabSSE<E>["on"],
+    on: on as MultiTabSSE<E>["on"],
+    once: once as MultiTabSSE<E>["once"],
     onMessage(handler) {
       messageHandlers.add(handler);
-      return () => messageHandlers.delete(handler);
+      return () => {
+        messageHandlers.delete(handler);
+      };
     },
     onStatus(handler) {
       statusHandlers.add(handler);
-      return () => statusHandlers.delete(handler);
+      return () => {
+        statusHandlers.delete(handler);
+      };
     },
     onError(handler) {
       errorHandlers.add(handler);
-      return () => errorHandlers.delete(handler);
+      return () => {
+        errorHandlers.delete(handler);
+      };
     },
     onClose(handler) {
       closeHandlers.add(handler);
-      return () => closeHandlers.delete(handler);
+      return () => {
+        closeHandlers.delete(handler);
+      };
     },
-    onSuspectGap(handler) {
-      gapHandlers.add(handler);
-      return () => gapHandlers.delete(handler);
-    },
+    onGap,
+    onSuspectGap: onGap,
     onResume(handler) {
       resumeHandlers.add(handler);
-      return () => resumeHandlers.delete(handler);
+      return () => {
+        resumeHandlers.delete(handler);
+      };
     },
     onRole(handler) {
       roleHandlers.add(handler);
-      return () => roleHandlers.delete(handler);
+      return () => {
+        roleHandlers.delete(handler);
+      };
     },
     start() {
       wanted = true;
@@ -530,6 +567,7 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
       errorHandlers.clear();
       closeHandlers.clear();
       gapHandlers.clear();
+      resumeHandlers.clear();
       roleHandlers.clear();
       eventHandlers.clear();
     },
