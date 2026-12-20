@@ -51,7 +51,7 @@ describe("resume point", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const client = new SSEClient({ url: "/s", resumeFrom: "42" });
+    const client = new SSEClient({ url: "/s", resume: { from: "42" } });
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
 
     const headers = fetchMock.mock.calls[0]![1].headers as Headers;
@@ -69,8 +69,7 @@ describe("resume point", () => {
 
     const client = new SSEClient({
       url: "/s",
-      persistKey: "alarm",
-      persistStorage: storage,
+      resume: { persist: "alarm", storage },
     });
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
 
@@ -89,9 +88,7 @@ describe("resume point", () => {
 
     const client = new SSEClient({
       url: "/s",
-      resumeFrom: "fresh",
-      persistKey: "alarm",
-      persistStorage: storage,
+      resume: { from: "fresh", persist: "alarm", storage },
     });
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
 
@@ -116,7 +113,7 @@ describe("resume point", () => {
       ),
     );
 
-    const client = new SSEClient({ url: "/s", persistKey: "alarm", persistStorage: storage });
+    const client = new SSEClient({ url: "/s", resume: { persist: "alarm", storage } });
     await vi.waitFor(() => expect(client.lastEventId).toBe("3"));
 
     // Three events, one write at most: persistence must not be per message.
@@ -128,30 +125,30 @@ describe("resume point", () => {
     expect(storage.entries.get("alarm")).toBe("3");
   });
 
-  it("derives a stable key when persistKey is true", () => {
+  it("derives a stable key when persistKey is true", async () => {
     const storage = memoryStorage();
-    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(openResponse({}))));
-
-    const first = new SSEClient({
-      url: "/s",
-      body: { topics: ["a"] },
-      persistKey: true,
-      persistStorage: storage,
-      autoStart: false,
-    });
-    const second = new SSEClient({
-      url: "/s",
-      body: { topics: ["a"] },
-      persistKey: true,
-      persistStorage: storage,
-      autoStart: false,
-    });
-    // Nothing is written before an id exists, but both instances must agree on the key,
-    // which is what makes the second page load resume where the first stopped.
-    expect((first as unknown as { persistKey: string }).persistKey).toBe(
-      (second as unknown as { persistKey: string }).persistKey,
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init: RequestInit) =>
+        Promise.resolve(openResponse(init, ["id: 5\ndata: a\n\n"])),
+      ),
     );
-    expect((first as unknown as { persistKey: string }).persistKey).toContain("sse-client:resume:");
+    const make = (autoStart: boolean) =>
+      new SSEClient({
+        url: "/s",
+        request: { body: { topics: ["a"] } },
+        resume: { persist: true, storage },
+        autoStart,
+      });
+
+    const first = make(true);
+    await vi.waitFor(() => expect(first.lastEventId).toBe("5"));
+    first.close();
+    // Both instances must agree on the key, which is what makes the second page
+    // load resume where the first stopped.
+    const second = make(false);
+    expect(second.lastEventId).toBe("5");
+    expect([...storage.entries.keys()][0]).toContain("sse-client:resume:");
 
     first.close();
     second.close();
@@ -163,7 +160,7 @@ describe("resume point", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const client = new SSEClient({ url: "/s", persistKey: "alarm", persistStorage: null });
+    const client = new SSEClient({ url: "/s", resume: { persist: "alarm", storage: null } });
     await vi.waitFor(() => expect(client.lastEventId).toBe("9"));
     client.close();
     expect(client.closed).toBe(true);

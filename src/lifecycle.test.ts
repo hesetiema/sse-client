@@ -48,7 +48,7 @@ describe("start / close ordering", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const client = new SSEClient({ url: "/s", resumeFrom: "7" });
+    const client = new SSEClient({ url: "/s", resume: { from: "7" } });
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
 
     client.restart();
@@ -82,7 +82,7 @@ describe("start / close ordering", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const client = new SSEClient({ url: "/s", pauseWhenHidden: true });
+    const client = new SSEClient({ url: "/s", stream: { pauseWhenHidden: true } });
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
 
     // `offline` is observed through window events, which do not exist in Node;

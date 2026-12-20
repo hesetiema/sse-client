@@ -35,11 +35,33 @@ afterEach(() => {
 
 describe("useSSE", () => {
   it("dispatches messages into refs and dispose() tears everything down", async () => {
+    let push: ((chunk: string) => void) | undefined;
     vi.stubGlobal(
       "fetch",
-      vi.fn((_url: string, init: RequestInit) =>
-        Promise.resolve(hangingResponse(init, ['event: A\ndata: {"v":1}\n\n'])),
-      ),
+      vi.fn((_url: string, init: RequestInit) => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            push = (chunk: string) => {
+              try {
+                controller.enqueue(encoder.encode(chunk));
+              } catch {
+                // stream already aborted after dispose
+              }
+            };
+            push('event: A\ndata: {"v":1}\n\n');
+            init.signal?.addEventListener("abort", () => {
+              try {
+                controller.error(new DOMException("aborted", "AbortError"));
+              } catch {
+                // already closed
+              }
+            });
+          },
+        });
+        return Promise.resolve(
+          new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+        );
+      }),
     );
 
     const received: number[] = [];
@@ -57,11 +79,10 @@ describe("useSSE", () => {
     view.dispose();
     expect(view.client.closed).toBe(true);
 
-    // the subscription registered through the composable is gone as well
-    const clientHandlers = (
-      view.client as unknown as { eventHandlers: Map<string, Set<unknown>> }
-    ).eventHandlers;
-    expect(clientHandlers.get("A")?.size ?? 0).toBe(0);
+    // Anything pushed after dispose() must not reach the handler.
+    push?.('event: A\ndata: {"v":2}\n\n');
+    await Promise.resolve();
+    expect(received).toEqual([1]);
   });
 
   it("stops without losing the composable, and dispose() is idempotent", async () => {
@@ -97,7 +118,7 @@ describe("useSSE", () => {
     const ring = createRingBuffer<string>({ capacity: 2 });
     const view = useSSE({
       url: "/s",
-      onMessage: (message) => ring.push(message.data as string),
+      hooks: { message: (message) => ring.push(message.data as string) },
     });
 
     await vi.waitFor(() => expect(ring.length).toBe(2));
@@ -114,15 +135,11 @@ describe("useSSE", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const viewA = useSSE<{ A: { v: number } }>({
-      url: "/s",
-      parse: (raw) => JSON.parse(raw),
-      shared: true,
+    const viewA = useSharedSSE<{ A: { v: number } }>({
+      subscription: () => ({ url: "/s", parse: (raw) => JSON.parse(raw) }),
     });
-    const viewB = useSSE<{ A: { v: number } }>({
-      url: "/s",
-      parse: (raw) => JSON.parse(raw),
-      shared: true,
+    const viewB = useSharedSSE<{ A: { v: number } }>({
+      subscription: () => ({ url: "/s", parse: (raw) => JSON.parse(raw) }),
     });
 
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
@@ -132,12 +149,13 @@ describe("useSSE", () => {
     expect(viewB.lastEvent.value?.data).toEqual({ v: 1 });
     expect(viewB.status.value).toBe("open");
 
+    const shared = viewA.client!;
     viewA.dispose();
-    expect(viewA.client.closed).toBe(false);
+    expect(shared.closed).toBe(false);
     expect(getSharedSSEClientCount()).toBe(1);
 
     viewB.dispose();
-    expect(viewA.client.closed).toBe(true);
+    expect(shared.closed).toBe(true);
     expect(getSharedSSEClientCount()).toBe(0);
   });
 
@@ -147,15 +165,21 @@ describe("useSSE", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const viewA = useSSE({ url: "/s", body: [{ floorId: "F1" }], shared: true });
-    const viewB = useSSE({ url: "/s", body: [{ floorId: "F2" }], shared: true });
+    const viewA = useSharedSSE({
+      subscription: () => ({ url: "/s", request: { body: [{ floorId: "F1" }] } }),
+    });
+    const viewB = useSharedSSE({
+      subscription: () => ({ url: "/s", request: { body: [{ floorId: "F2" }] } }),
+    });
 
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-    expect(viewA.client).not.toBe(viewB.client);
+    const clientA = viewA.client!;
+    const clientB = viewB.client!;
+    expect(clientA).not.toBe(clientB);
 
     viewA.dispose();
-    expect(viewA.client.closed).toBe(true);
-    expect(viewB.client.closed).toBe(false);
+    expect(clientA.closed).toBe(true);
+    expect(clientB.closed).toBe(false);
     viewB.dispose();
   });
 });
@@ -169,7 +193,7 @@ describe("useSharedSSE", () => {
 
     const floor = ref("F1");
     const view = useSharedSSE({
-      subscription: () => ({ url: "/s", body: [{ floorId: floor.value }] }),
+      subscription: () => ({ url: "/s", request: { body: [{ floorId: floor.value }] } }),
     });
 
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
@@ -239,7 +263,7 @@ describe("useSharedSSE", () => {
     expect(view.key.value).toBeNull();
 
     view.on("IOT", () => {});
-    const key = view.configure({ url: "/s", body: [{ floorId: "F1" }] });
+    const key = view.configure({ url: "/s", request: { body: [{ floorId: "F1" }] } });
 
     expect(key).not.toBeNull();
     expect(view.key.value).toBe(key);
@@ -247,5 +271,101 @@ describe("useSharedSSE", () => {
 
     view.dispose();
     expect(getSharedSSEClientCount()).toBe(0);
+  });
+
+  it("supports stop, start, restart, onGap, onResume and post-dispose guards", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response("id: 1\ndata: a\n\n", {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+      )
+      .mockImplementation((_url: string, init: RequestInit) =>
+        Promise.resolve(hangingResponse(init, ["id: 2\ndata: b\n\n"])),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const gaps: string[] = [];
+    const resumes: (number | undefined)[] = [];
+    const view = useSharedSSE({
+      subscription: () => ({ url: "/s", retry: () => 0 }),
+    });
+    const offGap = view.onGap((info) => gaps.push(info.reason));
+    const offResume = view.onResume((info) => resumes.push(info.skipped));
+
+    await vi.waitFor(() => expect(resumes).toEqual([1]));
+    expect(gaps).toEqual(["reconnect"]);
+
+    offGap();
+    offResume();
+
+    view.stop();
+    expect(view.key.value).toBeNull();
+    expect(view.status.value).toBe("idle");
+
+    // `restart()` when unconfigured delegates to `start()`.
+    view.restart();
+    await vi.waitFor(() => expect(view.key.value).not.toBeNull());
+
+    // `restart()` when configured restarts the live client.
+    const callsBefore = fetchMock.mock.calls.length;
+    view.restart();
+    await vi.waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(callsBefore));
+
+    // After dispose, operations are safe no-ops and idempotent.
+    view.dispose();
+    view.dispose();
+    expect(view.status.value).toBe("closed");
+    expect(view.configure({ url: "/s" })).toBeNull();
+    view.start();
+    view.on("X", () => {})();
+  });
+
+  it("useSSE supports onGap, onResume, restart, and user hook chaining", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response("id: 10\ndata: first\n\n", {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+      )
+      .mockImplementation((_url: string, init: RequestInit) =>
+        Promise.resolve(hangingResponse(init, ["id: 11\ndata: second\n\n"])),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const statuses: string[] = [];
+    const errors: string[] = [];
+    const messages: string[] = [];
+    const gaps: string[] = [];
+    const resumes: (number | undefined)[] = [];
+
+    const view = useSSE({
+      url: "/s",
+      retry: () => 0,
+      hooks: {
+        status: (s) => statuses.push(s),
+        error: (e) => errors.push(e.kind),
+        message: (m) => messages.push(m.raw),
+      },
+    });
+    view.onGap((info) => gaps.push(info.reason));
+    view.onResume((info) => resumes.push(info.skipped));
+
+    await vi.waitFor(() => expect(resumes).toEqual([1]));
+    expect(gaps).toEqual(["reconnect"]);
+    expect(messages).toEqual(["first", "second"]);
+    expect(statuses).toContain("open");
+    expect(errors).toEqual([]);
+
+    const callsBefore = fetchMock.mock.calls.length;
+    view.restart();
+    await vi.waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(callsBefore));
+
+    view.dispose();
+    view.on("X", () => {})();
   });
 });

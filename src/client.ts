@@ -1,25 +1,24 @@
-import { SSEError, isRetryableStatus, toSSEError } from "./errors.js";
+import { SSEError, toSSEError } from "./errors.js";
+import { StreamBus, type ConnectionSubscriptions } from "./emitter.js";
+import { ResumeCursor } from "./cursor.js";
+import { createFanout, type SseFanout } from "./fanout.js";
+import { Lifecycle } from "./lifecycle.js";
 import {
   normalizeOptions,
   type ResolvedSSEClientOptions,
-  type RetryContext,
   type SSEClientOptions,
 } from "./options.js";
-import { createFanout, type SseFanout } from "./fanout.js";
-import { isValidEventId } from "./id.js";
 import {
   DEFAULT_MAX_BUFFER_SIZE,
   createSSEParser,
   type ParsedEvent,
   type SSEParser,
 } from "./parser.js";
-import {
-  deriveResumeKey,
-  readResumePoint,
-  resolveResumeStorage,
-  writeResumePoint,
-  type ResumeStorage,
-} from "./resume.js";
+import { deriveResumeKey, resolveResumeStorage } from "./resume.js";
+import { RetryController } from "./retry.js";
+import { ConnectionState, type SuspendReason } from "./state.js";
+import { Watchdog } from "./watchdog.js";
+import { Transport, discardBody, pump, resolveBodyOption } from "./transport.js";
 import type {
   SSECloseReason,
   SSEEventMap,
@@ -46,11 +45,8 @@ export type {
   SSEClientOptions,
 } from "./options.js";
 
-const EVENT_STREAM_CONTENT_TYPE = "text/event-stream";
-/** Prevents tight reconnect loops when the server drops the connection immediately. */
-const MIN_RETRY_DELAY = 200;
-/** At most one resume-point write per second, no matter how fast the stream is. */
-const PERSIST_THROTTLE = 1000;
+/** Default time budget for an overlap rotation candidate. */
+const DEFAULT_ROTATE_TIMEOUT = 30_000;
 
 /**
  * Server-Sent Events client.
@@ -62,76 +58,46 @@ const PERSIST_THROTTLE = 1000;
  * - Routes events by name to multiple subscribers, so one connection serves many components
  * - Idle watchdog, proactive rotation, offline/background suspension, shared
  *   connections (see `createSharedSSEClient`)
+ *
+ * The class itself only orchestrates the connection loop. The parts live apart:
+ * `ConnectionState` (status, suspension, why an attempt was aborted), `Transport`
+ * (request/response), `RetryController` (attempts and delays), `ResumeCursor`
+ * (ids, dedupe, persistence), `Lifecycle` (browser signals) and `StreamBus`
+ * (subscriptions).
  */
-export class SSEClient<E extends object = SSEEventMap> {
+export class SSEClient<E extends object = SSEEventMap> implements ConnectionSubscriptions<E> {
   /** Grouped options, flattened once by `normalizeOptions`. */
   private readonly options: ResolvedSSEClientOptions;
   private readonly parser: SSEParser;
   private readonly eventFilter: Set<string> | null;
+  private readonly bus: StreamBus<E>;
+  private readonly machine = new ConnectionState();
+  private readonly cursor: ResumeCursor;
+  private readonly retry: RetryController;
+  private readonly transport: Transport;
+  private readonly lifecycle: Lifecycle;
   /** Memoised so repeated `fanout()` calls share one `"*"` subscription. */
   private fanoutInstance: SseFanout | null = null;
   private readonly pluginTeardowns = new Set<Unsubscribe>();
 
-  private state: SSEStatus = "idle";
-  private finished = false;
+  /** Whether the connection loop is on the stack (it outlives `close()` until it unwinds). */
   private running = false;
-  private suspended: "hidden" | "offline" | null = null;
-  private attempt = 0;
-  private lastEventIdValue = "";
-  /** Ids refused because they cannot survive a `Last-Event-ID` round trip. */
-  private invalidIdCount = 0;
-  /** Events suppressed as replays under `resume.dedupe`. */
-  private duplicateCount = 0;
-  /** Every id already dispatched; only filled when `resume.dedupe` is on. */
-  private readonly seenEventIds = new Set<string>();
-  /** Set once an unmatchable id has been reported, so a broken server reports once. */
-  private invalidIdReported = false;
-  private serverRetryDelay: number | undefined;
-  /** Where `lastEventId` is persisted, `null` when persistence is off. */
-  private readonly persistKey: string | null;
-  private readonly persistStorage: ResumeStorage | null;
-  private persistTimer: ReturnType<typeof setTimeout> | null = null;
-  private persistDirty = false;
-  private onPageHide?: () => void;
-  /** Resume point requested by `setResumePoint`, applied by the next request. */
-  private pendingResumePoint: string | null = null;
-  private idleTimedOut = false;
-  private rotating = false;
-  /** Overlap rotation: the candidate connection is accepted and waits for the loop to adopt it. */
-  private handedOver = false;
+  /** Set by `start()` while the old loop is still unwinding. */
+  private pendingRestart = false;
   private probing = false;
+  /** Overlap rotation: the candidate connection is accepted and waits for the loop to adopt it. */
   private preparedAttempt: { response: Response; controller: AbortController } | null = null;
   private probeController: AbortController | null = null;
-  /** Set when `suspend()` aborts the attempt, so the abort is not read as an error. */
-  private suspendAbort = false;
-  /** Set by `restart()` while the old loop is still unwinding. */
-  private pendingRestart = false;
-  private idleTimer: ReturnType<typeof setTimeout> | null = null;
-  private rotateTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly watchdog: Watchdog;
   private cancelController = new AbortController();
   private attemptController: AbortController | null = null;
   private runPromise: Promise<void> | null = null;
   private resumeWaiter: (() => void) | null = null;
-  private lifecycleBound = false;
-  private onVisibilityChange?: () => void;
-  private onOffline?: () => void;
-  private onOnline?: () => void;
 
-  private readonly messageHandlers = new Set<(message: SSEMessage) => void>();
-  private readonly eventHandlers = new Map<string, Set<(data: unknown, message: SSEMessage) => void>>();
-  private readonly statusHandlers = new Set<(status: SSEStatus) => void>();
-  private readonly errorHandlers = new Set<(error: SSEError, attempt: number) => void>();
-  private readonly openHandlers = new Set<(response: Response) => void>();
-  private readonly closeHandlers = new Set<(reason: SSECloseReason, error?: SSEError) => void>();
-  private readonly gapHandlers = new Set<(info: SSEGapInfo) => void>();
-  private readonly resumeHandlers = new Set<(info: SSEResumeInfo) => void>();
   /** Last seen drop count, so each new drop reports one gap instead of one per chunk. */
   private lastDropped = 0;
   /** Set once a gap is reported; cleared when a connection opens again. */
   private gapReported = false;
-  /** Set when a connection opens with a resume point, consumed by its first identified event. */
-  private resumeCheckPending = false;
-  private resumeCheckFrom = "";
 
   constructor(options: SSEClientOptions) {
     if (!options?.url) {
@@ -139,7 +105,17 @@ export class SSEClient<E extends object = SSEEventMap> {
     }
     const resolved = normalizeOptions(options);
     this.options = resolved;
-    this.persistKey = resolved.persistKey
+    this.bus = new StreamBus<E>((error) => this.reportHandlerError(error));
+    this.transport = new Transport(resolved);
+    this.retry = new RetryController({
+      policy: resolved.retry,
+      maxRetry: resolved.maxRetry,
+      baseDelay: resolved.retryBaseDelay,
+      maxDelay: resolved.retryMaxDelay,
+      stableAfter: resolved.stableAfter,
+    });
+
+    const key = resolved.persistKey
       ? typeof resolved.persistKey === "string"
         ? resolved.persistKey
         : deriveResumeKey({
@@ -148,28 +124,58 @@ export class SSEClient<E extends object = SSEEventMap> {
             body: resolveBodyOption(resolved.body),
           })
       : null;
-    this.persistStorage = this.persistKey
-      ? resolveResumeStorage(resolved.persistStorage)
-      : null;
-    // An explicit `resumeFrom` wins over what the previous page load stored.
-    const seeded =
-      resolved.resumeFrom ?? readResumePoint(this.persistStorage, this.persistKey ?? "");
-    // A resume point that cannot be echoed back (a stored value a proxy mangled,
-    // a snapshot id carrying a newline) would break every reconnect for this tab,
-    // so it is dropped instead of sent. The counter is the only trace: a broken
-    // seed is better silenced than surfaced as a gap on a stream that never ran.
-    if (seeded && isValidEventId(seeded)) {
-      this.lastEventIdValue = seeded;
-    } else if (seeded) {
-      this.invalidIdCount += 1;
-    }
+    this.cursor = new ResumeCursor(
+      {
+        from: resolved.resumeFrom,
+        key,
+        storage: key ? resolveResumeStorage(resolved.persistStorage) : null,
+        dedupe: resolved.dedupe === true,
+      },
+      {
+        invalid: () =>
+          this.bus.emit("gap", {
+            reason: "id",
+            lastId: this.cursor.lastEventId,
+            attempt: this.retry.attempt,
+          }),
+        resumed: (lastId, firstId) => this.reportResume(lastId, firstId),
+      },
+    );
+
+    this.watchdog = new Watchdog({
+      idleTimeout: resolved.idleTimeout ?? 0,
+      rotateInterval: resolved.rotateInterval ?? 0,
+      onIdle: () => {
+        this.machine.abortWith("idle");
+        this.attemptController?.abort();
+      },
+      onRotate: () => {
+        if (this.options.rotateMode === "overlap") {
+          void this.rotateOverlap();
+          return;
+        }
+        // `restart` closes first and leans on `Last-Event-ID`; `overlap` promises no
+        // gap, so only the restart path is worth warning about.
+        this.reportGap("rotate");
+        this.machine.abortWith("rotate");
+        this.attemptController?.abort();
+      },
+    });
+
+    this.lifecycle = new Lifecycle({
+      pauseWhenHidden: resolved.pauseWhenHidden === true,
+      persists: this.cursor.persists,
+      suspended: () => this.machine.suspended,
+      suspend: (reason) => this.suspend(reason),
+      resume: () => this.resume(),
+      flush: () => this.cursor.flush(),
+    });
+
     this.parser = createSSEParser({
       maxBufferSize: resolved.maxBufferSize ?? DEFAULT_MAX_BUFFER_SIZE,
       overflowPolicy: resolved.overflowPolicy ?? "close",
       onEvent: (event) => this.handleParsedEvent(event),
-      onRetry: (delay) => {
-        this.serverRetryDelay = delay;
-      },
+      onRetry: (delay) => this.retry.hint(delay),
     });
     this.eventFilter = resolved.events?.length ? new Set(resolved.events) : null;
     if (resolved.onMessage) this.onMessage(resolved.onMessage);
@@ -177,7 +183,7 @@ export class SSEClient<E extends object = SSEEventMap> {
     if (resolved.onError) this.onError(resolved.onError);
     if (resolved.onOpen) this.onOpen(resolved.onOpen);
     if (resolved.onClose) this.onClose(resolved.onClose);
-    if (resolved.onSuspectGap) this.onSuspectGap(resolved.onSuspectGap);
+    if (resolved.onGap) this.onGap(resolved.onGap);
     if (resolved.onResume) this.onResume(resolved.onResume);
     if (resolved.autoStart !== false) {
       this.start();
@@ -186,22 +192,22 @@ export class SSEClient<E extends object = SSEEventMap> {
 
   /** Current state. */
   get status(): SSEStatus {
-    return this.state;
+    return this.machine.status;
   }
 
   /** Whether the client is finally closed and will not reconnect. */
   get closed(): boolean {
-    return this.finished;
+    return this.machine.finished;
   }
 
   /** Consecutive retry count; resets once a connection proves stable. */
   get attempts(): number {
-    return this.attempt;
+    return this.retry.attempt;
   }
 
   /** Latest event id, sent back as `Last-Event-ID` on reconnect. */
   get lastEventId(): string {
-    return this.lastEventIdValue;
+    return this.cursor.lastEventId;
   }
 
   /** URL the client requests. */
@@ -216,12 +222,12 @@ export class SSEClient<E extends object = SSEEventMap> {
 
   /** Ids refused because they cannot survive a `Last-Event-ID` round trip. */
   get invalidIds(): number {
-    return this.invalidIdCount;
+    return this.cursor.invalidIds;
   }
 
   /** Events suppressed as replays under `resume.dedupe`. */
   get duplicates(): number {
-    return this.duplicateCount;
+    return this.cursor.duplicates;
   }
 
   /** Resolves when the connection terminates (closed or retries exhausted). Never rejects. */
@@ -235,30 +241,25 @@ export class SSEClient<E extends object = SSEEventMap> {
       // `close()` aborts the attempt, but `running` only clears once the loop has
       // unwound. Queueing the start is what makes `stop(); start();` work instead
       // of silently leaving the client closed.
-      if (this.finished) {
+      if (this.machine.finished) {
         this.pendingRestart = true;
       }
       return this;
     }
-    if (this.finished) {
+    if (this.machine.finished) {
       this.reset();
     }
     // A suspended loop (offline, hidden page) is woken by resume(), not by start().
-    if (this.suspended) {
+    if (this.machine.suspended) {
       return this;
     }
     // Bind the lifecycle listeners before the hidden-page check: a client
     // constructed while the page is hidden (WebView preload, background tab)
     // must still hear the visibilitychange event that resumes it later.
-    this.bindLifecycle();
+    this.lifecycle.bind();
     // Do not request anything while the page is hidden; wait for visibilitychange.
-    // This is the usual case for WebView preloading.
-    if (
-      this.options.pauseWhenHidden &&
-      typeof document !== "undefined" &&
-      document.hidden
-    ) {
-      this.suspended = "hidden";
+    if (this.lifecycle.hidden) {
+      this.machine.suspended = "hidden";
       this.setState("idle");
       return this;
     }
@@ -271,7 +272,7 @@ export class SSEClient<E extends object = SSEEventMap> {
       .finally(() => {
         this.running = false;
         // Only now is it safe to start again: the old loop has fully exited.
-        if (this.pendingRestart && this.finished) {
+        if (this.pendingRestart && this.machine.finished) {
           this.pendingRestart = false;
           this.start();
         }
@@ -283,7 +284,7 @@ export class SSEClient<E extends object = SSEEventMap> {
   close(): void {
     // An explicit close must win over a queued restart.
     this.pendingRestart = false;
-    if (this.finished) {
+    if (this.machine.finished) {
       return;
     }
     this.finish("user");
@@ -292,21 +293,13 @@ export class SSEClient<E extends object = SSEEventMap> {
   /**
    * Replace the resume point used by the next connection.
    *
-   * The usual caller is an `onSuspectGap` handler: refetch a snapshot, then hand
-   * its id to the client so the reconnect asks the server to continue from there.
-   * The running stream is left untouched — rewinding `Last-Event-ID` mid-stream
-   * would desynchronise the parser instead of healing the gap.
+   * The usual caller is an `onGap` handler: refetch a snapshot, then hand its id
+   * to the client so the reconnect asks the server to continue from there. The
+   * running stream is left untouched — rewinding `Last-Event-ID` mid-stream would
+   * desynchronise the parser instead of healing the gap.
    */
   setResumePoint(id: string): void {
-    if (!isValidEventId(id)) {
-      // Refusing beats storing: a point the server cannot match restarts the
-      // stream somewhere arbitrary, and nothing reports it. Keeping the previous
-      // point is the only outcome that can still be repaired by a snapshot.
-      this.invalidIdCount += 1;
-      this.reportInvalidId();
-      return;
-    }
-    this.pendingResumePoint = id;
+    this.cursor.propose(id);
   }
 
   /** Reconnect after closing, keeping `lastEventId` so the server can resume. */
@@ -324,71 +317,51 @@ export class SSEClient<E extends object = SSEEventMap> {
   ): Unsubscribe;
   /** Subscribe to every message by passing `"*"`. */
   on(event: "*", handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
+  on(event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
   on(event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe {
-    let handlers = this.eventHandlers.get(event);
-    if (!handlers) {
-      handlers = new Set();
-      this.eventHandlers.set(event, handlers);
-    }
-    handlers.add(handler);
-    return () => {
-      const current = this.eventHandlers.get(event);
-      if (!current) {
-        return;
-      }
-      current.delete(handler);
-      if (!current.size) {
-        this.eventHandlers.delete(event);
-      }
-    };
+    return this.bus.on(event, handler);
   }
 
   /** Subscribe to one event name for a single delivery. */
   once<K extends Extract<keyof E, string>>(
     event: K,
     handler: (data: E[K], message: SSEMessage) => void,
-  ): Unsubscribe {
-    const off = this.on(event, (data, message) => {
-      off();
-      handler(data, message);
-    });
-    return off;
+  ): Unsubscribe;
+  once(event: "*", handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
+  once(event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
+  once(event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe {
+    return this.bus.once(event, handler);
   }
 
   /** Subscribe to every message regardless of event name. */
   onMessage(handler: (message: SSEMessage) => void): Unsubscribe {
-    return subscribe(this.messageHandlers, handler);
+    return this.bus.onMessage(handler);
   }
 
   onStatus(handler: (status: SSEStatus) => void): Unsubscribe {
-    return subscribe(this.statusHandlers, handler);
+    return this.bus.onStatus(handler);
   }
 
   onError(handler: (error: SSEError, attempt: number) => void): Unsubscribe {
-    return subscribe(this.errorHandlers, handler);
+    return this.bus.onError(handler);
   }
 
   onOpen(handler: (response: Response) => void): Unsubscribe {
-    return subscribe(this.openHandlers, handler);
+    return this.bus.onOpen(handler);
   }
 
   onClose(handler: (reason: SSECloseReason, error?: SSEError) => void): Unsubscribe {
-    return subscribe(this.closeHandlers, handler);
+    return this.bus.onClose(handler);
   }
 
   /** Subscribe to "the stream may have skipped data" reports (same as `hooks.gap`). */
   onGap(handler: (info: SSEGapInfo) => void): Unsubscribe {
-    return subscribe(this.gapHandlers, handler);
-  }
-
-  /** @deprecated Renamed to `onGap` to match `hooks.gap`. */
-  onSuspectGap(handler: (info: SSEGapInfo) => void): Unsubscribe {
-    return this.onGap(handler);
+    return this.bus.onGap(handler);
   }
 
   /** Subscribe to resume verification reports (see `onResume`). */
   onResume(handler: (info: SSEResumeInfo) => void): Unsubscribe {
-    return subscribe(this.resumeHandlers, handler);
+    return this.bus.onResume(handler);
   }
 
   /**
@@ -405,7 +378,7 @@ export class SSEClient<E extends object = SSEEventMap> {
    */
   fanout(): SseFanout {
     this.fanoutInstance ??= createFanout(
-      { on: (event, handler) => this.on(event, handler) },
+      { on: (event, handler) => this.bus.on(event, handler as never) },
       { onHandlerError: this.options.onHandlerError },
     );
     return this.fanoutInstance;
@@ -417,7 +390,7 @@ export class SSEClient<E extends object = SSEEventMap> {
    * A returned function runs once on close.
    */
   use(plugin: SsePlugin<E>): this {
-    if (this.finished) {
+    if (this.machine.finished) {
       return this;
     }
     try {
@@ -432,57 +405,27 @@ export class SSEClient<E extends object = SSEEventMap> {
   }
 
   // ---------------------------------------------------------------------------
-  // Internals
+  // Connection loop
   // ---------------------------------------------------------------------------
 
-  private get retryBaseDelay(): number {
-    return this.options.retryBaseDelay ?? 1000;
-  }
-
-  private get retryMaxDelay(): number {
-    return this.options.retryMaxDelay ?? 30_000;
-  }
-
-  private get maxRetry(): number {
-    return this.options.maxRetry ?? Infinity;
-  }
-
-  private get stableAfter(): number {
-    return this.options.stableAfter ?? 10_000;
-  }
-
-  private get reconnectOnEnd(): boolean {
-    return this.options.reconnectOnEnd ?? true;
-  }
-
   private reset(): void {
-    this.finished = false;
-    this.attempt = 0;
-    this.idleTimedOut = false;
+    this.machine.reopen();
+    this.retry.reset();
     this.gapReported = false;
-    this.resumeCheckPending = false;
-    this.resumeCheckFrom = "";
-    this.rotating = false;
-    this.handedOver = false;
     this.probing = false;
     this.discardPreparedAttempt();
-    this.suspended = null;
-    this.suspendAbort = false;
     this.pendingRestart = false;
-    this.serverRetryDelay = undefined;
-    this.clearTimers();
+    this.watchdog.clear();
     this.cancelController = new AbortController();
     this.attemptController = null;
-    // A reopen is a new lifecycle: the replay set would otherwise suppress ids
-    // this client is now legitimately asking the server to send again.
-    this.seenEventIds.clear();
-    this.invalidIdReported = false;
+    this.cursor.reset();
     this.parser.reset();
   }
 
   private async connect(): Promise<void> {
-    while (!this.finished) {
-      if (this.suspended) {
+    const machine = this.machine;
+    while (!machine.finished) {
+      if (machine.suspended) {
         // Do not reconnect while suspended; wait for resume() to wake us up.
         await this.waitForResume();
         continue;
@@ -491,8 +434,8 @@ export class SSEClient<E extends object = SSEEventMap> {
       const startedAt = Date.now();
       // Cleared per attempt: a suspend that happened while the loop was sleeping
       // must not be mistaken for a failure of this attempt.
-      this.suspendAbort = false;
-      this.setState(this.attempt === 0 ? "connecting" : "reconnecting");
+      machine.clearCause();
+      this.setState(this.retry.attempt === 0 ? "connecting" : "reconnecting");
 
       // An overlap rotation leaves an accepted candidate behind: adopt its controller so
       // closing or suspending the client also aborts the connection that replaced the old one.
@@ -508,35 +451,30 @@ export class SSEClient<E extends object = SSEEventMap> {
         failure = toSSEError(error);
       }
 
-      this.clearIdle();
-      this.clearRotate();
-      if (this.finished) {
+      this.watchdog.clear();
+      if (machine.finished) {
         return;
       }
-      // A suspend (offline, hidden page) aborts the running attempt. `resume()`
-      // may already have cleared `suspended` before this rejection is observed,
-      // so the abort flag is checked as well; otherwise an interrupted attempt
-      // looks like a terminal error and closes the client for good.
-      const suspendedAbort = this.suspendAbort;
-      this.suspendAbort = false;
-      if (this.suspended || suspendedAbort) {
+      // A suspend (offline, hidden page) aborts the running attempt. `resume()` may
+      // already have woken the machine before this rejection is observed, so the
+      // recorded cause is checked as well; otherwise an interrupted attempt looks
+      // like a terminal error and closes the client for good.
+      const cause = machine.takeCause();
+      if (machine.suspended || cause === "suspend") {
         this.setState("idle");
         continue;
       }
 
       // Proactive rotation: reconnect immediately, keeping lastEventId and skipping backoff.
       // In overlap mode the abort comes from handing the stream over, which is not a failure.
-      if (this.rotating || this.handedOver) {
-        this.rotating = false;
-        this.handedOver = false;
-        this.attempt = 0;
+      if (cause === "rotate" || cause === "handover") {
+        this.retry.attempt = 0;
         continue;
       }
 
-      // Treat an idle timeout as a retryable network error so a missing
-      // heartbeat cannot leave a zombie connection behind.
-      if (this.idleTimedOut) {
-        this.idleTimedOut = false;
+      // An idle timeout is a retryable network error, so a missing heartbeat
+      // cannot leave a zombie connection behind.
+      if (cause === "idle") {
         failure = new SSEError("SSE idle timeout, reconnecting", {
           kind: "heartbeat",
           retryable: true,
@@ -544,24 +482,19 @@ export class SSEClient<E extends object = SSEEventMap> {
       }
 
       const elapsed = Date.now() - startedAt;
-      // A connection that lived long enough means the failure was transient,
-      // so reset the retry budget.
-      if (elapsed >= this.stableAfter) {
-        this.attempt = 0;
-      }
-      this.attempt += 1;
+      const attempt = this.retry.settle(elapsed);
 
       if (failure) {
-        this.emit(this.errorHandlers, failure, this.attempt);
+        this.bus.emit("error", failure, attempt);
       }
 
-      if (!failure && !this.reconnectOnEnd) {
+      if (!failure && this.options.reconnectOnEnd === false) {
         this.finish("end");
         return;
       }
 
-      const delay = await this.decideDelay({
-        attempt: this.attempt,
+      const delay = await this.retry.decide({
+        attempt,
         error: failure ?? undefined,
         elapsed,
       });
@@ -578,55 +511,6 @@ export class SSEClient<E extends object = SSEEventMap> {
     }
   }
 
-  /** Open one connection and validate it (throws on failure). */
-  private async request(signal: AbortSignal): Promise<Response> {
-    const { method = "POST", fetch: fetchImpl } = this.options;
-    // Recompute per attempt: a body factory is how filters/instance ids change
-    // without rebuilding the client.
-    const body = resolveBodyOption(this.options.body);
-    const init: RequestInit = {
-      method,
-      headers: await this.resolveHeaders(),
-      body: method === "GET" || body === undefined ? undefined : serializeBody(body),
-      signal,
-      cache: "no-store",
-      credentials: this.options.credentials ?? "same-origin",
-    };
-
-    const response = fetchImpl
-      ? await fetchImpl(this.options.url, init)
-      : await fetch(this.options.url, init);
-
-    if (!response.ok) {
-      throw new SSEError(`SSE request failed: HTTP ${response.status}`, {
-        kind: "http",
-        status: response.status,
-        retryable: isRetryableStatus(response.status),
-        // A 429/503 usually knows better than the backoff curve when to come back.
-        retryAfter: parseRetryAfter(response.headers.get("retry-after")),
-      });
-    }
-    if (this.options.strictContentType !== false) {
-      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-      if (!contentType.startsWith(EVENT_STREAM_CONTENT_TYPE)) {
-        // Two usual causes: a gateway/auth page returned HTML, or the backend
-        // did not declare produces.
-        throw new SSEError(
-          `SSE response content-type is not ${EVENT_STREAM_CONTENT_TYPE} (got "${contentType || "(empty)"}")`,
-          { kind: "protocol", status: response.status, retryable: false },
-        );
-      }
-    }
-    if (!response.body) {
-      throw new SSEError("Streaming is not supported in this environment (response.body is null)", {
-        kind: "protocol",
-        status: response.status,
-        retryable: false,
-      });
-    }
-    return response;
-  }
-
   /**
    * Open one connection and read it until the stream ends (throws on failure).
    *
@@ -634,65 +518,51 @@ export class SSEClient<E extends object = SSEEventMap> {
    *   request, so the switch costs no reconnect gap.
    */
   private async openOnce(signal: AbortSignal, prepared?: Response): Promise<void> {
-    const response = prepared ?? (await this.request(signal));
+    const response = prepared ?? (await this.transport.open(signal, () => this.cursor.take()));
 
     this.setState("open");
     // A fresh connection starts a new episode: the next gap is worth reporting again.
     this.gapReported = false;
     // If this request carried a resume point, the first identified event decides
     // whether the server continued from it or silently started at "now".
-    if (this.lastEventIdValue) {
-      this.resumeCheckPending = true;
-      this.resumeCheckFrom = this.lastEventIdValue;
-    }
-    this.armRotate();
-    this.emit(this.openHandlers, response);
+    this.cursor.connected();
+    this.watchdog.armRotate();
+    this.bus.emit("open", response);
 
     this.parser.reset();
-    const body = response.body;
-    if (!body) {
-      // A prepared response already passed validation; this narrowing is for the compiler.
-      throw new SSEError("Streaming is not supported in this environment (response.body is null)", {
-        kind: "protocol",
-        status: response.status,
-        retryable: false,
-      });
-    }
-    const reader = body.getReader();
-    // Decode in streaming mode so multi-byte characters split across chunks survive.
-    const decoder = new TextDecoder("utf-8");
-    this.armIdle();
-
+    this.watchdog.armIdle();
     const yieldEvery = this.options.yieldEvery ?? 0;
 
     try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-        this.armIdle();
-        this.parser.feed(decoder.decode(value, { stream: true }), yieldEvery);
-        // With a budget the parser stops mid-chunk: yield, then continue. This is
-        // what keeps a chunk carrying thousands of events out of a single task.
-        while (this.parser.stalled) {
-          await this.yieldToEventLoop(signal);
-          this.parser.feed("", yieldEvery);
+      await pump(response, {
+        chunk: (text) => {
+          this.watchdog.armIdle();
+          this.parser.feed(text, yieldEvery);
+          // With a budget the parser stops mid-chunk: yield, then continue. This is
+          // what keeps a chunk carrying thousands of events out of a single task.
+          if (this.parser.stalled) {
+            return this.drainStalled(signal, yieldEvery);
+          }
           this.reportOverflow();
-        }
-        this.reportOverflow();
-      }
-      this.parser.feed(decoder.decode());
-      this.reportOverflow();
+          return undefined;
+        },
+        end: (text) => {
+          this.parser.feed(text);
+          this.reportOverflow();
+        },
+      });
     } finally {
-      try {
-        reader.releaseLock();
-      } catch {
-        // releaseLock can throw after an abort; that is fine.
-      }
-      this.clearIdle();
-      this.clearRotate();
+      this.watchdog.clear();
     }
+  }
+
+  private async drainStalled(signal: AbortSignal, yieldEvery: number): Promise<void> {
+    while (this.parser.stalled) {
+      await this.yieldToEventLoop(signal);
+      this.parser.feed("", yieldEvery);
+      this.reportOverflow();
+    }
+    this.reportOverflow();
   }
 
   /**
@@ -711,6 +581,10 @@ export class SSEClient<E extends object = SSEEventMap> {
       throw new DOMException("The operation was aborted.", "AbortError");
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // Events and reports
+  // ---------------------------------------------------------------------------
 
   /** Report discarded messages, and turn an overflow into a terminal error under the "close" policy. */
   private reportOverflow(): void {
@@ -738,81 +612,34 @@ export class SSEClient<E extends object = SSEEventMap> {
   private reportGap(reason: SSEGapReason): void {
     // Without a resume point there is nothing to continue from, but a dropped
     // message is data loss either way, so that reason is always reported.
-    if (reason !== "drop" && !this.lastEventIdValue) {
+    if (reason !== "drop" && !this.cursor.lastEventId) {
       return;
     }
     if (this.gapReported) {
       return;
     }
     this.gapReported = true;
-    this.emit(this.gapHandlers, {
+    this.bus.emit("gap", {
       reason,
-      lastId: this.lastEventIdValue,
-      attempt: this.attempt,
-    });
-  }
-
-  /**
-   * Report an id the resume cursor cannot carry.
-   *
-   * Once per client, not once per episode: a server that mints unmatchable ids
-   * does it on every event of every connection, and one actionable report beats
-   * a line after each reconnect. `invalidIds` keeps the running total. The flag
-   * deliberately does not share `gapReported`, so a contract violation early in
-   * the stream cannot mask the `reconnect` gap that follows it.
-   */
-  private reportInvalidId(): void {
-    if (this.invalidIdReported) {
-      return;
-    }
-    this.invalidIdReported = true;
-    this.emit(this.gapHandlers, {
-      reason: "id",
-      lastId: this.lastEventIdValue,
-      attempt: this.attempt,
+      lastId: this.cursor.lastEventId,
+      attempt: this.retry.attempt,
     });
   }
 
   /** Compare the first id of the new stream with the resume point that was sent. */
-  private reportResume(firstId: string): void {
-    const lastId = this.resumeCheckFrom;
-    this.resumeCheckFrom = "";
+  private reportResume(lastId: string, firstId: string): void {
     const from = toIntegerId(lastId);
     const to = toIntegerId(firstId);
     const skipped = from === null || to === null ? undefined : to - from;
-    this.emit(this.resumeHandlers, {
+    this.bus.emit("resume", {
       lastId,
       firstId,
       skipped,
       // 0 replays the last event, 1 is a perfect continuation; anything above is a
       // hole, and negatives are duplicates the server sent twice.
       continuous: skipped === undefined ? undefined : skipped <= 1,
-      attempt: this.attempt,
+      attempt: this.retry.attempt,
     });
-  }
-
-  private async resolveHeaders(): Promise<Headers> {
-    const { headers, method = "POST" } = this.options;
-    const extra = typeof headers === "function" ? await headers() : headers;
-    const resolved = new Headers(extra);
-    if (!resolved.has("Accept")) {
-      resolved.set("Accept", EVENT_STREAM_CONTENT_TYPE);
-    }
-    if (method !== "GET" && !resolved.has("Content-Type")) {
-      resolved.set("Content-Type", "application/json");
-    }
-    // A resume point set while a stream was running replaces the in-memory one at
-    // the moment the next request is built, so an in-flight stream is never
-    // rewound and the new position is what the server resumes from.
-    if (this.pendingResumePoint !== null) {
-      this.lastEventIdValue = this.pendingResumePoint;
-      this.pendingResumePoint = null;
-      this.schedulePersist();
-    }
-    if (this.lastEventIdValue) {
-      resolved.set("Last-Event-ID", this.lastEventIdValue);
-    }
-    return resolved;
   }
 
   private handleParsedEvent(event: ParsedEvent): void {
@@ -831,83 +658,24 @@ export class SSEClient<E extends object = SSEEventMap> {
         return;
       }
     }
-    // An id the resume cursor cannot carry is refused before it can reach
-    // `Last-Event-ID` or storage. The message is still delivered under the
-    // previous id: the payload is not in question, only the position it claimed.
-    let eventId = event.id;
-    if (eventId && !isValidEventId(eventId)) {
-      this.invalidIdCount += 1;
-      this.reportInvalidId();
-      eventId = "";
+    const id = this.cursor.accept(event.id);
+    if (id === null) {
+      // A replay under `resume.dedupe`: for a token stream a second dispatch is a
+      // duplicated word in the output, so it is dropped here rather than reported.
+      return;
     }
-    // Verified before the allow-list filter and before the id fallback: the check
-    // is about what the server said, not about what this client cares about.
-    if (this.resumeCheckPending && eventId) {
-      this.resumeCheckPending = false;
-      this.reportResume(eventId);
-    }
-    if (eventId) {
-      if (this.options.dedupe) {
-        if (this.seenEventIds.has(eventId)) {
-          // The server resumed inclusively, or re-sent a wider overlap. For a
-          // token stream a second dispatch is a duplicated word in the output,
-          // so it is dropped here rather than reported.
-          this.duplicateCount += 1;
-          return;
-        }
-        this.seenEventIds.add(eventId);
-      }
-      if (eventId !== this.lastEventIdValue) {
-        this.lastEventIdValue = eventId;
-        this.schedulePersist();
-      }
-    }
-    const id = eventId || this.lastEventIdValue;
     const name = event.event || "message";
     // Filter after updating the id so the resume position never moves backwards.
     if (this.eventFilter && !this.eventFilter.has(name)) {
       return;
     }
-    this.dispatch({
+    this.bus.dispatch({
       id,
       event: name,
       data,
       raw: event.data,
       receivedAt: Date.now(),
     });
-  }
-
-  private dispatch(message: SSEMessage): void {
-    this.emit(this.messageHandlers, message);
-
-    const named = this.eventHandlers.get(message.event);
-    if (named) {
-      for (const handler of [...named]) {
-        this.safeCall(handler, message.data, message);
-      }
-    }
-    if (message.event !== "*") {
-      const wildcard = this.eventHandlers.get("*");
-      if (wildcard) {
-        for (const handler of [...wildcard]) {
-          this.safeCall(handler, message.data, message);
-        }
-      }
-    }
-  }
-
-  private emit<A extends unknown[]>(handlers: Set<(...args: A) => void>, ...args: A): void {
-    for (const handler of [...handlers]) {
-      this.safeCall(handler, ...args);
-    }
-  }
-
-  private safeCall<A extends unknown[]>(handler: (...args: A) => void, ...args: A): void {
-    try {
-      handler(...args);
-    } catch (error) {
-      this.reportHandlerError(error);
-    }
   }
 
   private reportHandlerError(error: unknown): void {
@@ -930,37 +698,19 @@ export class SSEClient<E extends object = SSEEventMap> {
     console.error(`[sse-client] plugin ${phase} failed`, error);
   }
 
-  private async decideDelay(context: RetryContext): Promise<number | false> {
-    if (this.options.retry) {
-      return await this.options.retry(context);
+  private setState(next: SSEStatus): void {
+    if (this.machine.transition(next)) {
+      this.bus.emit("status", next);
     }
-    if (context.error && !context.error.retryable) {
-      return false;
-    }
-    if (context.attempt > this.maxRetry) {
-      return false;
-    }
-    return this.nextDelay(context.attempt, context.error?.retryAfter);
   }
 
-  /**
-   * Reconnect delay. Precedence: `Retry-After` on the failed response, then the
-   * stream's `retry:` field, then exponential backoff with ±20% jitter. Both
-   * server hints are clamped so a broken header cannot park the client for a day.
-   */
-  private nextDelay(attempt: number, retryAfter?: number): number {
-    const hinted = retryAfter ?? this.serverRetryDelay;
-    if (hinted !== undefined) {
-      return Math.max(Math.min(hinted, this.retryMaxDelay), MIN_RETRY_DELAY);
-    }
-    const exponential = Math.min(this.retryMaxDelay, this.retryBaseDelay * 2 ** (attempt - 1));
-    const jittered = Math.round(exponential * (0.8 + Math.random() * 0.4));
-    return Math.max(jittered, MIN_RETRY_DELAY);
-  }
+  // ---------------------------------------------------------------------------
+  // Waiting and timers
+  // ---------------------------------------------------------------------------
 
   private sleep(delay: number): Promise<void> {
     return new Promise((resolve) => {
-      if (this.finished) {
+      if (this.machine.finished) {
         resolve();
         return;
       }
@@ -977,44 +727,13 @@ export class SSEClient<E extends object = SSEEventMap> {
   }
 
   private waitForResume(): Promise<void> {
-    if (this.finished) {
+    if (this.machine.finished) {
       return Promise.resolve();
     }
     return new Promise((resolve) => {
       // Only resume() / finish() wake this up, so the loop never exits while suspended.
       this.resumeWaiter = resolve;
     });
-  }
-
-  private armIdle(): void {
-    const timeout = this.options.idleTimeout ?? 0;
-    if (!timeout) {
-      return;
-    }
-    this.clearIdle();
-    this.idleTimer = setTimeout(() => {
-      this.idleTimedOut = true;
-      this.attemptController?.abort();
-    }, timeout);
-  }
-
-  private armRotate(): void {
-    const interval = this.options.rotateInterval ?? 0;
-    if (!interval) {
-      return;
-    }
-    this.clearRotate();
-    this.rotateTimer = setTimeout(() => {
-      if (this.options.rotateMode === "overlap") {
-        void this.rotateOverlap();
-        return;
-      }
-      // `restart` closes first and leans on `Last-Event-ID`; `overlap` promises no
-      // gap, so only the restart path is worth warning about.
-      this.reportGap("rotate");
-      this.rotating = true;
-      this.attemptController?.abort();
-    }, interval);
   }
 
   /**
@@ -1026,7 +745,8 @@ export class SSEClient<E extends object = SSEEventMap> {
    * between waits in the candidate's stream buffer, so no event is lost and none is replayed.
    */
   private async rotateOverlap(): Promise<void> {
-    if (this.probing || this.finished || this.suspended || this.preparedAttempt) {
+    const machine = this.machine;
+    if (this.probing || machine.finished || machine.suspended || this.preparedAttempt) {
       return;
     }
     this.probing = true;
@@ -1036,23 +756,23 @@ export class SSEClient<E extends object = SSEEventMap> {
     const timer = setTimeout(() => controller.abort(), timeout);
 
     try {
-      const response = await this.request(controller.signal);
+      const response = await this.transport.open(controller.signal, () => this.cursor.take());
       const current = this.attemptController;
-      if (this.finished || this.suspended || !current) {
+      if (machine.finished || machine.suspended || !current) {
         // Nothing to hand the candidate over to: release it instead of parking a stream.
         await discardBody(response);
         return;
       }
       this.preparedAttempt = { response, controller };
-      this.handedOver = true;
+      machine.abortWith("handover");
       current.abort();
     } catch (error) {
       // A candidate that cannot be opened says nothing about the stream that is running:
       // keep it and try again on the next tick instead of trading it for a broken connection.
       const probeError = toSSEError(error);
-      if (!this.finished && !this.suspended && probeError.kind !== "aborted") {
-        this.emit(this.errorHandlers, probeError, this.attempt);
-        this.armRotate();
+      if (!machine.finished && !machine.suspended && probeError.kind !== "aborted") {
+        this.bus.emit("error", probeError, this.retry.attempt);
+        this.watchdog.armRotate();
       }
     } finally {
       clearTimeout(timer);
@@ -1065,7 +785,7 @@ export class SSEClient<E extends object = SSEEventMap> {
   private discardPreparedAttempt(): void {
     const prepared = this.preparedAttempt;
     this.preparedAttempt = null;
-    this.handedOver = false;
+    this.machine.clearCause("handover");
     if (!prepared) {
       return;
     }
@@ -1073,147 +793,17 @@ export class SSEClient<E extends object = SSEEventMap> {
     void discardBody(prepared.response);
   }
 
-  private clearIdle(): void {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
-  }
-
-  private clearRotate(): void {
-    if (this.rotateTimer) {
-      clearTimeout(this.rotateTimer);
-      this.rotateTimer = null;
-    }
-  }
-
-  private clearTimers(): void {
-    this.clearIdle();
-    this.clearRotate();
-  }
-
   // ---------------------------------------------------------------------------
-  // Resume point persistence
+  // Offline / background handling and shutdown
   // ---------------------------------------------------------------------------
 
-  /**
-   * Mark the resume point dirty.
-   *
-   * Writing on every event would turn a fast stream into one synchronous storage
-   * write per message, so writes are coalesced to at most one per
-   * `PERSIST_THROTTLE` and flushed on close, suspend and `pagehide`.
-   */
-  private schedulePersist(): void {
-    if (!this.persistStorage) {
+  private suspend(reason: SuspendReason): void {
+    if (!this.machine.suspend(reason)) {
       return;
     }
-    this.persistDirty = true;
-    if (this.persistTimer) {
-      return;
-    }
-    this.persistTimer = setTimeout(() => {
-      this.persistTimer = null;
-      this.flushPersist();
-    }, PERSIST_THROTTLE);
-  }
-
-  /** Write the pending resume point to storage, if it changed. */
-  private flushPersist(): void {
-    if (this.persistTimer) {
-      clearTimeout(this.persistTimer);
-      this.persistTimer = null;
-    }
-    if (!this.persistDirty) {
-      return;
-    }
-    this.persistDirty = false;
-    writeResumePoint(this.persistStorage, this.persistKey ?? "", this.lastEventIdValue);
-  }
-
-  private setState(next: SSEStatus): void {
-    if (this.state === next) {
-      return;
-    }
-    this.state = next;
-    this.emit(this.statusHandlers, next);
-  }
-
-  // ---------------------------------------------------------------------------
-  // Offline / background handling
-  // ---------------------------------------------------------------------------
-
-  /** Network state is always observed: no reconnects while offline, an immediate one when back online. */
-  private bindLifecycle(): void {
-    if (this.lifecycleBound) {
-      return;
-    }
-    this.lifecycleBound = true;
-
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      this.onOffline = () => this.suspend("offline");
-      this.onOnline = () => {
-        if (this.suspended === "offline") {
-          this.resume();
-        }
-      };
-      window.addEventListener("offline", this.onOffline);
-      window.addEventListener("online", this.onOnline);
-    }
-
-    if (
-      this.persistStorage &&
-      typeof window !== "undefined" &&
-      typeof window.addEventListener === "function"
-    ) {
-      // `pagehide` also fires when the page enters the back/forward cache, which is
-      // the last moment a synchronous storage write is guaranteed to complete.
-      this.onPageHide = () => this.flushPersist();
-      window.addEventListener("pagehide", this.onPageHide);
-    }
-
-    if (
-      this.options.pauseWhenHidden &&
-      typeof document !== "undefined" &&
-      typeof document.addEventListener === "function"
-    ) {
-      this.onVisibilityChange = () => {
-        if (document.hidden) {
-          this.suspend("hidden");
-        } else if (this.suspended === "hidden") {
-          this.resume();
-        }
-      };
-      document.addEventListener("visibilitychange", this.onVisibilityChange);
-    }
-  }
-
-  private unbindLifecycle(): void {
-    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
-      if (this.onOffline) window.removeEventListener("offline", this.onOffline);
-      if (this.onOnline) window.removeEventListener("online", this.onOnline);
-    }
-    if (this.onPageHide && typeof window !== "undefined") {
-      window.removeEventListener("pagehide", this.onPageHide);
-    }
-    if (this.onVisibilityChange && typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", this.onVisibilityChange);
-    }
-    this.onOffline = undefined;
-    this.onOnline = undefined;
-    this.onPageHide = undefined;
-    this.onVisibilityChange = undefined;
-    this.lifecycleBound = false;
-  }
-
-  private suspend(reason: "hidden" | "offline"): void {
-    if (this.finished || this.suspended) {
-      return;
-    }
-    this.suspended = reason;
-    this.suspendAbort = true;
     // The page may be frozen from here on: persist before anything else.
-    this.flushPersist();
-    this.clearTimers();
+    this.cursor.flush();
+    this.watchdog.clear();
     this.probeController?.abort();
     this.probeController = null;
     this.discardPreparedAttempt();
@@ -1222,14 +812,14 @@ export class SSEClient<E extends object = SSEEventMap> {
   }
 
   private resume(): void {
-    if (this.finished) {
+    if (this.machine.finished) {
       return;
     }
     // The connection was aborted at suspend time, so anything produced since then
     // is unaccounted for.
     this.reportGap("resume");
-    this.suspended = null;
-    this.attempt = 0;
+    this.machine.wake();
+    this.retry.attempt = 0;
     if (this.running) {
       this.resumeWaiter?.();
       this.resumeWaiter = null;
@@ -1239,46 +829,33 @@ export class SSEClient<E extends object = SSEEventMap> {
   }
 
   private finish(reason: SSECloseReason, error?: SSEError): void {
-    if (this.finished) {
+    if (!this.machine.finish()) {
       return;
     }
-    this.finished = true;
-    this.flushPersist();
-    this.clearTimers();
+    this.cursor.flush();
+    this.watchdog.clear();
     this.probeController?.abort();
     this.probeController = null;
     this.discardPreparedAttempt();
-    this.unbindLifecycle();
+    this.lifecycle.unbind();
     this.cancelController.abort();
     this.attemptController?.abort();
     // Wake the connection loop in case it is waiting on a suspended state.
     this.resumeWaiter?.();
     this.resumeWaiter = null;
     this.setState("closed");
-    this.emit(this.closeHandlers, reason, error);
+    this.bus.emit("close", reason, error);
     // Release plugin resources: they would outlive the stream otherwise, which is
     // exactly the leak plugins are supposed to prevent. The fan-out is left alone
     // so consumers can still read `latest()` after the stream ended.
-    this.pluginTeardowns.forEach(teardown => {
+    this.pluginTeardowns.forEach((teardown) => {
       try {
         teardown();
-      } catch (error) {
-        this.reportPluginError(error, "teardown");
+      } catch (teardownError) {
+        this.reportPluginError(teardownError, "teardown");
       }
     });
     this.pluginTeardowns.clear();
-  }
-}
-
-/** Default time budget for an overlap rotation candidate. */
-const DEFAULT_ROTATE_TIMEOUT = 30_000;
-
-/** Release a candidate stream the client decided not to adopt. */
-async function discardBody(response: Response): Promise<void> {
-  try {
-    await response.body?.cancel();
-  } catch {
-    // The body may already be locked, aborted or fully read; nothing to release then.
   }
 }
 
@@ -1295,45 +872,4 @@ function toIntegerId(id: string): number | null {
   }
   const value = Number(id);
   return Number.isSafeInteger(value) ? value : null;
-}
-
-/**
- * `Retry-After` is either delta-seconds (`120`) or an HTTP date
- * (`Wed, 21 Oct 2015 07:28:00 GMT`); both become a delay in milliseconds.
- */
-function parseRetryAfter(value: string | null): number | undefined {
-  if (!value) {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  const seconds = Number(trimmed);
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.round(seconds * 1000);
-  }
-  const at = Date.parse(trimmed);
-  if (Number.isNaN(at)) {
-    return undefined;
-  }
-  return Math.max(0, at - Date.now());
-}
-
-/** Resolve a body factory; static values pass through untouched. */
-function resolveBodyOption(body: unknown): unknown {
-  return typeof body === "function" ? (body as () => unknown)() : body;
-}
-
-/** Serialize the body: strings / Blob / FormData pass through, everything else becomes JSON. */
-function serializeBody(body: unknown): BodyInit {
-  if (typeof body === "string" || body instanceof Blob || body instanceof FormData) {
-    return body;
-  }
-  return JSON.stringify(body);
-}
-
-/** Shared subscribe/unsubscribe implementation. */
-function subscribe<T>(handlers: Set<T>, handler: T): Unsubscribe {
-  handlers.add(handler);
-  return () => {
-    handlers.delete(handler);
-  };
 }

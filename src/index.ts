@@ -42,15 +42,12 @@ export type { JoinClientOptions, JoinHandle, JoinOptions } from "./join.js";
 // `getSharedSSEClientCount`, `closeAllSharedSSEClients`) live on the testing
 // entry: they exist for tests and teardown, not for application code.
 export {
-  acquireSSEClient,
   createSharedSSEClient,
   deriveShareKey,
-  useSharedSSEClient,
 } from "./share.js";
 export type {
   SharedSSEClientConfig,
   SharedSSEClientHandle,
-  SharedSSEHandle,
 } from "./share.js";
 
 // `createMultiTabSSE` is deliberately not re-exported here: it is one import

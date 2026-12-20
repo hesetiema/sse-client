@@ -38,7 +38,7 @@ describe("request options", () => {
     expect((fetchMock.mock.calls[0][1] as RequestInit).credentials).toBe("same-origin");
     client.close();
 
-    const crossOrigin = new SSEClient({ url: "/s", credentials: "include" });
+    const crossOrigin = new SSEClient({ url: "/s", request: { credentials: "include" } });
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     expect((fetchMock.mock.calls[1][1] as RequestInit).credentials).toBe("include");
     crossOrigin.close();
@@ -53,7 +53,7 @@ describe("request options", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const client = new SSEClient({ url: "/s", body: () => [{ floorId }] });
+    const client = new SSEClient({ url: "/s", request: { body: () => [{ floorId }] } });
     await vi.waitFor(() => expect(bodies.length).toBe(1));
     expect(bodies[0]).toEqual([{ floorId: "F1" }]);
 
@@ -146,30 +146,11 @@ describe("option groups", () => {
     expect(normalizeOptions({ url: "/s", stream: { rotate: 30_000 } }).rotateInterval).toBe(30_000);
   });
 
-  it("keeps a policy function and ignores the backoff knobs it owns", () => {
+  it("keeps a policy function in retry", () => {
     const policy = () => 100;
-    const flat = normalizeOptions({ url: "/s", retry: policy, maxRetry: 9 });
+    const flat = normalizeOptions({ url: "/s", retry: policy });
     expect(flat.retry).toBe(policy);
-    // A flat alias still lands; the policy simply ignores it at runtime.
-    expect(flat.maxRetry).toBe(9);
-  });
-
-  it("lets the group win over the deprecated flat alias", () => {
-    const flat = normalizeOptions({
-      url: "/s",
-      credentials: "omit",
-      idleTimeout: 1_000,
-      onStatus: () => undefined,
-      request: { credentials: "include" },
-      stream: { idleTimeout: 5_000 },
-    });
-    expect(flat.credentials).toBe("include");
-    expect(flat.idleTimeout).toBe(5_000);
-  });
-
-  it("is idempotent, so a normalised object can be normalised again", () => {
-    const once = normalizeOptions({ url: "/s", stream: { idleTimeout: 3_000 } });
-    expect(normalizeOptions(once)).toEqual(once);
+    expect(flat.maxRetry).toBeUndefined();
   });
 });
 
@@ -208,7 +189,7 @@ describe("plugins", () => {
 
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const onHandlerError = vi.fn();
-    const client = new SSEClient({ url: "/s", onHandlerError });
+    const client = new SSEClient({ url: "/s", hooks: { handlerError: onHandlerError } });
 
     client.use(() => {
       throw new Error("setup boom");
@@ -232,25 +213,15 @@ describe("plugins", () => {
 
 describe("share keys", () => {
   it("resolves body factories and ignores what does not reach the server", () => {
-    const base = deriveShareKey({ url: "/s", body: { a: 1 } });
-    const viaFactory = deriveShareKey({ url: "/s", body: () => ({ a: 1 }) });
+    const base = deriveShareKey({ url: "/s", request: { body: { a: 1 } } });
+    const viaFactory = deriveShareKey({ url: "/s", request: { body: () => ({ a: 1 }) } });
     expect(viaFactory).toBe(base);
 
-    const changedFilter = deriveShareKey({ url: "/s", body: () => ({ a: 2 }) });
+    const changedFilter = deriveShareKey({ url: "/s", request: { body: () => ({ a: 2 }) } });
     expect(changedFilter).not.toBe(base);
 
     // Nothing on the wire changes, so the decoder must not split the connection.
-    const withParse = deriveShareKey({ url: "/s", body: { a: 1 }, parse: JSON.parse });
+    const withParse = deriveShareKey({ url: "/s", request: { body: { a: 1 } }, parse: JSON.parse });
     expect(withParse).toBe(base);
-  });
-
-  it("derives one key for the grouped and the flat spelling", () => {
-    const flat = deriveShareKey({ url: "/s", body: { a: 1 }, events: ["ALARM"] });
-    const grouped = deriveShareKey({
-      url: "/s",
-      request: { body: { a: 1 } },
-      stream: { events: ["ALARM"] },
-    });
-    expect(grouped).toBe(flat);
   });
 });

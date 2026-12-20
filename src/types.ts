@@ -63,7 +63,7 @@ export interface SSEResumeInfo {
   attempt: number;
 }
 
-/** Reported through `onSuspectGap`; the caller decides whether to refetch a snapshot. */
+/** Reported through `onGap` / `hooks.gap`; the caller decides whether to refetch a snapshot. */
 export interface SSEGapInfo {
   reason: SSEGapReason;
   /** Resume point the client holds, empty when the server never sent an id. */

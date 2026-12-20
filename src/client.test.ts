@@ -62,13 +62,7 @@ describe("SSEClient transport", () => {
       );
     vi.stubGlobal("fetch", fetchMock);
 
-    const client = new SSEClient({
-      url: "/push/subscribe",
-      body: { topics: ["alarm"] },
-      headers: () => ({ token: "tk", "project-id": "p1" }),
-      parse: (raw) => JSON.parse(raw),
-      reconnectOnEnd: false,
-    });
+    const client = new SSEClient({ url: "/push/subscribe", parse: (raw) => JSON.parse(raw), request: { body: { topics: ["alarm"] }, headers: () => ({ token: "tk", "project-id": "p1" }) }, stream: { reconnectOnEnd: false } });
     const levels: unknown[] = [];
     client.on("ALARM", (alarm: { level: string }) => levels.push(alarm.level));
     await client.done;
@@ -87,7 +81,7 @@ describe("SSEClient transport", () => {
 
   it("messages without an event name default to message", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(textResponse(["data: a\n\n"])));
-    const client = new SSEClient({ url: "/s", reconnectOnEnd: false });
+    const client = new SSEClient({ url: "/s", stream: { reconnectOnEnd: false } });
     const received: SSEMessage[] = [];
     client.onMessage((message) => received.push(message));
     await client.done;
@@ -102,7 +96,7 @@ describe("SSEClient transport", () => {
       "fetch",
       vi.fn().mockResolvedValue(textResponse(["event: T\ndata: 1\n\nevent: T\ndata: 2\n\n"])),
     );
-    const client = new SSEClient({ url: "/s", reconnectOnEnd: false });
+    const client = new SSEClient({ url: "/s", stream: { reconnectOnEnd: false } });
     const first: unknown[] = [];
     const second: unknown[] = [];
     const off = client.on("T", (data) => first.push(data));
@@ -118,7 +112,7 @@ describe("SSEClient transport", () => {
       "fetch",
       vi.fn().mockResolvedValue(textResponse(["event: A\ndata: 1\n\nevent: B\ndata: 2\n\n"])),
     );
-    const client = new SSEClient({ url: "/s", reconnectOnEnd: false });
+    const client = new SSEClient({ url: "/s", stream: { reconnectOnEnd: false } });
     const names: string[] = [];
     client.on("*", (_data, message) => names.push(message.event));
     await client.done;
@@ -128,7 +122,7 @@ describe("SSEClient transport", () => {
   it("GET requests send no body", async () => {
     const fetchMock = vi.fn().mockResolvedValue(textResponse(["data: a\n\n"]));
     vi.stubGlobal("fetch", fetchMock);
-    const client = new SSEClient({ url: "/s", method: "GET", body: { a: 1 }, reconnectOnEnd: false });
+    const client = new SSEClient({ url: "/s", request: { method: "GET", body: { a: 1 } }, stream: { reconnectOnEnd: false } });
     await client.done;
     expect(fetchMock.mock.calls[0][1].body).toBeUndefined();
   });
@@ -138,7 +132,7 @@ describe("SSEClient transport", () => {
     vi.stubGlobal("fetch", fetchMock);
     const onError = vi.fn();
     const onClose = vi.fn();
-    const client = new SSEClient({ url: "/s", onError, onClose });
+    const client = new SSEClient({ url: "/s", hooks: { error: onError, close: onClose } });
     await client.done;
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -156,13 +150,7 @@ describe("SSEClient transport", () => {
     vi.stubGlobal("fetch", fetchMock);
     const received: SSEMessage[] = [];
 
-    const client = new SSEClient({
-      url: "/s",
-      retryBaseDelay: 10,
-      maxRetry: 3,
-      reconnectOnEnd: false,
-      onMessage: (message) => received.push(message),
-    });
+    const client = new SSEClient({ url: "/s", retry: { baseDelay: 10, max: 3 }, stream: { reconnectOnEnd: false }, hooks: { message: (message) => received.push(message) } });
     await vi.advanceTimersByTimeAsync(1000);
     await client.done;
 
@@ -176,7 +164,7 @@ describe("SSEClient transport", () => {
     vi.stubGlobal("fetch", fetchMock);
     const onClose = vi.fn();
 
-    const client = new SSEClient({ url: "/s", retryBaseDelay: 10, maxRetry: 2, onClose });
+    const client = new SSEClient({ url: "/s", retry: { baseDelay: 10, max: 2 }, hooks: { close: onClose } });
     await vi.advanceTimersByTimeAsync(2000);
     await client.done;
 
@@ -193,12 +181,7 @@ describe("SSEClient transport", () => {
     vi.stubGlobal("fetch", fetchMock);
     const received: SSEMessage[] = [];
 
-    const client = new SSEClient({
-      url: "/s",
-      retryBaseDelay: 10,
-      maxRetry: 1,
-      onMessage: (message) => received.push(message),
-    });
+    const client = new SSEClient({ url: "/s", retry: { baseDelay: 10, max: 1 }, hooks: { message: (message) => received.push(message) } });
     await vi.advanceTimersByTimeAsync(1000);
     await client.done;
 
@@ -220,7 +203,7 @@ describe("SSEClient transport", () => {
       ),
     );
     const onClose = vi.fn();
-    const client = new SSEClient({ url: "/s", onClose });
+    const client = new SSEClient({ url: "/s", hooks: { close: onClose } });
     await vi.waitFor(() => expect(client.status).toBe("open"));
     client.close();
     await client.done;
@@ -244,15 +227,7 @@ describe("SSEClient transport", () => {
     const onError = vi.fn();
     const received: SSEMessage[] = [];
 
-    const client = new SSEClient({
-      url: "/s",
-      idleTimeout: 50,
-      retryBaseDelay: 10,
-      maxRetry: 2,
-      reconnectOnEnd: false,
-      onMessage: (message) => received.push(message),
-      onError,
-    });
+    const client = new SSEClient({ url: "/s", stream: { idleTimeout: 50, reconnectOnEnd: false }, retry: { baseDelay: 10, max: 2 }, hooks: { message: (message) => received.push(message), error: onError } });
     await vi.advanceTimersByTimeAsync(1000);
     await client.done;
 
@@ -273,12 +248,7 @@ describe("SSEClient transport", () => {
     );
     const received: SSEMessage[] = [];
 
-    const client = new SSEClient({
-      url: "/s",
-      rotateInterval: 100,
-      retryBaseDelay: 5000,
-      onMessage: (message) => received.push(message),
-    });
+    const client = new SSEClient({ url: "/s", retry: { baseDelay: 5000 }, hooks: { message: (message) => received.push(message) }, stream: { rotate: { interval: 100 } } });
     await vi.advanceTimersByTimeAsync(120);
 
     // rotation at 100ms triggers an immediate second request (with a 5s backoff there would still be one call)
@@ -305,13 +275,7 @@ describe("SSEClient overlap rotation", () => {
     const received: SSEMessage[] = [];
     const onError = vi.fn();
 
-    const client = new SSEClient({
-      url: "/s",
-      rotateInterval: 100,
-      rotateMode: "overlap",
-      onMessage: (message) => received.push(message),
-      onError,
-    });
+    const client = new SSEClient({ url: "/s", hooks: { message: (message) => received.push(message), error: onError }, stream: { rotate: { interval: 100, mode: "overlap" } } });
     await vi.advanceTimersByTimeAsync(50);
     expect(received.map((message) => message.data)).toEqual(["msg-1"]);
 
@@ -348,12 +312,7 @@ describe("SSEClient overlap rotation", () => {
     );
     const onError = vi.fn();
 
-    const client = new SSEClient({
-      url: "/s",
-      rotateInterval: 100,
-      rotateMode: "overlap",
-      onError,
-    });
+    const client = new SSEClient({ url: "/s", hooks: { error: onError }, stream: { rotate: { interval: 100, mode: "overlap" } } });
     await vi.advanceTimersByTimeAsync(120);
 
     expect(callCount).toBe(2);
@@ -385,13 +344,7 @@ describe("SSEClient overlap rotation", () => {
     );
     const onError = vi.fn();
 
-    const client = new SSEClient({
-      url: "/s",
-      rotateInterval: 100,
-      rotateMode: "overlap",
-      rotateTimeout: 20,
-      onError,
-    });
+    const client = new SSEClient({ url: "/s", hooks: { error: onError }, stream: { rotate: { interval: 100, mode: "overlap", timeout: 20 } } });
     await vi.advanceTimersByTimeAsync(150);
 
     expect(callCount).toBe(2);
@@ -422,12 +375,7 @@ describe("SSEClient extension points", () => {
       return false;
     };
     const received: SSEMessage[] = [];
-    const client = new SSEClient({
-      url: "/s",
-      retry,
-      reconnectOnEnd: false,
-      onMessage: (message) => received.push(message),
-    });
+    const client = new SSEClient({ url: "/s", retry, stream: { reconnectOnEnd: false }, hooks: { message: (message) => received.push(message) } });
     await vi.advanceTimersByTimeAsync(50);
     await client.done;
 
@@ -456,12 +404,7 @@ describe("SSEClient extension points", () => {
     };
 
     const received: SSEMessage[] = [];
-    const client = new SSEClient({
-      url: "/s",
-      retry,
-      reconnectOnEnd: false,
-      onMessage: (message) => received.push(message),
-    });
+    const client = new SSEClient({ url: "/s", retry, stream: { reconnectOnEnd: false }, hooks: { message: (message) => received.push(message) } });
     await vi.advanceTimersByTimeAsync(50);
     await client.done;
 
@@ -477,7 +420,7 @@ describe("SSEClient extension points", () => {
     );
     const onHandlerError = vi.fn();
     const received: unknown[] = [];
-    const client = new SSEClient({ url: "/s", reconnectOnEnd: false, onHandlerError });
+    const client = new SSEClient({ url: "/s", stream: { reconnectOnEnd: false }, hooks: { handlerError: onHandlerError } });
     client.on("T", (data) => {
       if (data === "1") {
         throw new Error("boom");
@@ -497,18 +440,12 @@ describe("SSEClient extension points", () => {
     );
     const onHandlerError = vi.fn();
     const received: unknown[] = [];
-    const client = new SSEClient({
-      url: "/s",
-      reconnectOnEnd: false,
-      onHandlerError,
-      parse: (raw) => {
+    const client = new SSEClient({ url: "/s", parse: (raw) => {
         if (raw === "bad") {
           throw new Error("invalid json");
         }
         return raw;
-      },
-      onMessage: (message) => received.push(message.data),
-    });
+      }, stream: { reconnectOnEnd: false }, hooks: { handlerError: onHandlerError, message: (message) => received.push(message.data) } });
     await client.done;
 
     expect(onHandlerError).toHaveBeenCalledTimes(1);
@@ -526,12 +463,7 @@ describe("SSEClient extension points", () => {
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(textResponse([frame])));
     const received: SSEMessage<FramePayload>[] = [];
-    const client = new SSEClient({
-      url: "/s",
-      parse: (raw) => JSON.parse(raw),
-      reconnectOnEnd: false,
-      onMessage: (message) => received.push(message),
-    });
+    const client = new SSEClient({ url: "/s", parse: (raw) => JSON.parse(raw), stream: { reconnectOnEnd: false }, hooks: { message: (message) => received.push(message) } });
     await client.done;
 
     expect(received).toHaveLength(1);
@@ -550,11 +482,7 @@ describe("SSEClient extension points", () => {
   it("state flows connecting → open → closed", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(textResponse(["data: a\n\n"])));
     const states: string[] = [];
-    const client = new SSEClient({
-      url: "/s",
-      reconnectOnEnd: false,
-      onStatus: (status) => states.push(status),
-    });
+    const client = new SSEClient({ url: "/s", stream: { reconnectOnEnd: false }, hooks: { status: (status) => states.push(status) } });
     expect(client.status).toBe("connecting");
     await client.done;
     expect(states).toEqual(["connecting", "open", "closed"]);
@@ -574,7 +502,7 @@ describe("SSEClient protocol robustness", () => {
     const onError = vi.fn();
     const onClose = vi.fn();
 
-    const client = new SSEClient({ url: "/s", onError, onClose });
+    const client = new SSEClient({ url: "/s", hooks: { error: onError, close: onClose } });
     await client.done;
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -590,12 +518,7 @@ describe("SSEClient protocol robustness", () => {
     vi.stubGlobal("fetch", fetchMock);
     const received: SSEMessage[] = [];
 
-    const client = new SSEClient({
-      url: "/s",
-      strictContentType: false,
-      reconnectOnEnd: false,
-      onMessage: (message) => received.push(message),
-    });
+    const client = new SSEClient({ url: "/s", stream: { strictContentType: false, reconnectOnEnd: false }, hooks: { message: (message) => received.push(message) } });
     await client.done;
 
     expect(received.map((message) => message.data)).toEqual(["a"]);
@@ -606,7 +529,7 @@ describe("SSEClient protocol robustness", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(textResponse([huge, huge])));
     const onError = vi.fn();
 
-    const client = new SSEClient({ url: "/s", maxBufferSize: 1024, onError });
+    const client = new SSEClient({ url: "/s", limits: { maxBufferSize: 1024 }, hooks: { error: onError } });
     await client.done;
 
     expect(onError.mock.calls[0][0].kind).toBe("protocol");
@@ -653,12 +576,7 @@ describe("SSEClient protocol robustness", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(textResponse([chunk])));
 
     const received: string[] = [];
-    const client = new SSEClient({
-      url: "/s",
-      yieldEvery: 2,
-      reconnectOnEnd: false,
-      onMessage: (message) => received.push(message.raw),
-    });
+    const client = new SSEClient({ url: "/s", limits: { yieldEvery: 2 }, stream: { reconnectOnEnd: false }, hooks: { message: (message) => received.push(message.raw) } });
     await client.done;
 
     expect(received).toEqual(["1", "2", "3", "4", "5", "6"]);
@@ -678,12 +596,7 @@ describe("SSEClient protocol robustness", () => {
     );
     const received: string[] = [];
 
-    const client = new SSEClient({
-      url: "/s",
-      events: ["ALARM"],
-      reconnectOnEnd: false,
-      onMessage: (message) => received.push(message.event),
-    });
+    const client = new SSEClient({ url: "/s", stream: { events: ["ALARM"], reconnectOnEnd: false }, hooks: { message: (message) => received.push(message.event) } });
     await client.done;
 
     expect(received).toEqual(["ALARM"]);
@@ -696,7 +609,7 @@ describe("SSEClient protocol robustness", () => {
       vi.fn().mockResolvedValue(textResponse(["data: 1\n\ndata: 2\n\n"])),
     );
     const received: SSEMessage[] = [];
-    const client = new SSEClient({ url: "/s", reconnectOnEnd: false });
+    const client = new SSEClient({ url: "/s", stream: { reconnectOnEnd: false } });
     client.once("message", (data, message) => received.push(message));
     await client.done;
 
@@ -712,12 +625,7 @@ describe("SSEClient protocol robustness", () => {
     const received: SSEMessage[] = [];
     const onClose = vi.fn();
 
-    const client = new SSEClient({
-      url: "/s",
-      endSignal: "[DONE]",
-      onMessage: (message) => received.push(message),
-      onClose,
-    });
+    const client = new SSEClient({ url: "/s", stream: { endSignal: "[DONE]" }, hooks: { message: (message) => received.push(message), close: onClose } });
     await client.done;
 
     expect(received.map((message) => message.data)).toEqual(["hello"]);
@@ -748,7 +656,7 @@ describe("SSEClient protocol robustness", () => {
       ),
     );
     const received: unknown[] = [];
-    const client = new SSEClient({ url: "/s", reconnectOnEnd: false });
+    const client = new SSEClient({ url: "/s", stream: { reconnectOnEnd: false } });
     client.onMessage((message) => received.push(message.data));
     await client.done;
 
@@ -811,7 +719,7 @@ describe("SSEClient offline handling", () => {
     const fetchMock = vi.fn().mockResolvedValue(textResponse(["data: a\n\n"]));
     vi.stubGlobal("fetch", fetchMock);
 
-    const client = new SSEClient({ url: "/s", reconnectOnEnd: false });
+    const client = new SSEClient({ url: "/s", stream: { reconnectOnEnd: false } });
     await client.done;
 
     // dispatching offline after unbind must not change state (listeners removed)
@@ -857,7 +765,7 @@ describe("SSEClient suspend and resume", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const client = new SSEClient({ url: "/s", pauseWhenHidden: true });
+    const client = new SSEClient({ url: "/s", stream: { pauseWhenHidden: true } });
     expect(client.status).toBe("idle");
     expect(fetchMock).not.toHaveBeenCalled();
 
@@ -877,7 +785,7 @@ describe("SSEClient suspend and resume", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const client = new SSEClient({ url: "/s", pauseWhenHidden: true });
+    const client = new SSEClient({ url: "/s", stream: { pauseWhenHidden: true } });
     await vi.waitFor(() => expect(client.status).toBe("open"));
 
     page.hide();
@@ -902,7 +810,7 @@ describe("SSEClient suspend and resume", () => {
     vi.stubGlobal("fetch", fetchMock);
     const onClose = vi.fn();
 
-    const client = new SSEClient({ url: "/s", onClose });
+    const client = new SSEClient({ url: "/s", hooks: { close: onClose } });
     await vi.waitFor(() => expect(client.status).toBe("open"));
 
     // a network blip shorter than one macrotask

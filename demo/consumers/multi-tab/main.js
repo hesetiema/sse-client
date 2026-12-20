@@ -67,7 +67,7 @@ function connect(config) {
   showRole(instance.role);
   instance.onRole(showRole);
 
-  instance.onSuspectGap(({ reason }) => {
+  instance.onGap(({ reason }) => {
     if (reason === "promote") {
       add(`本页接管了连接（promote），中间可能缺一段，真实业务应重拉快照`, "warn");
     }

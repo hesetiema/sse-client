@@ -71,7 +71,7 @@ describe("an id the resume cursor cannot carry", () => {
     const gaps: SSEGapInfo[] = [];
     const received: string[] = [];
     const client = new SSEClient({ url: "/s", autoStart: false });
-    client.onSuspectGap((info) => gaps.push(info));
+    client.onGap((info) => gaps.push(info));
     client.onMessage((message) => received.push(`${message.id}:${message.data}`));
     client.start();
 
@@ -98,7 +98,7 @@ describe("an id the resume cursor cannot carry", () => {
 
     const gaps: SSEGapInfo[] = [];
     const client = new SSEClient({ url: "/s", autoStart: false });
-    client.onSuspectGap((info) => gaps.push(info));
+    client.onGap((info) => gaps.push(info));
     client.start();
 
     await vi.waitFor(() => expect(client.invalidIds).toBe(2));
@@ -111,7 +111,7 @@ describe("an id the resume cursor cannot carry", () => {
     const fetchMock = vi.fn(() => Promise.resolve(sseResponse("")));
     vi.stubGlobal("fetch", fetchMock);
 
-    const client = new SSEClient({ url: "/s", resumeFrom: "7", autoStart: false });
+    const client = new SSEClient({ url: "/s", resume: { from: "7" }, autoStart: false });
     client.setResumePoint("8 ");
     client.setResumePoint("9");
 
@@ -134,8 +134,7 @@ describe("an id the resume cursor cannot carry", () => {
 
     const client = new SSEClient({
       url: "/s",
-      persistKey: "alarm",
-      persistStorage: storage,
+      resume: { persist: "alarm", storage },
       autoStart: false,
     });
 

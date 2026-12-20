@@ -60,7 +60,7 @@ describe("onResume", () => {
     const client = new SSEClient({
       url: "/s",
       retry: () => 0,
-      onResume: (info) => infos.push(info),
+      hooks: { resume: (info) => infos.push(info) },
     });
 
     await vi.waitFor(() => expect(infos).toHaveLength(1));
@@ -83,7 +83,7 @@ describe("onResume", () => {
     const client = new SSEClient({
       url: "/s",
       retry: () => 0,
-      onResume: (info) => infos.push(info),
+      hooks: { resume: (info) => infos.push(info) },
     });
 
     await vi.waitFor(() => expect(infos).toHaveLength(1));
@@ -106,7 +106,7 @@ describe("onResume", () => {
     const client = new SSEClient({
       url: "/s",
       retry: () => 0,
-      onResume: (info) => infos.push(info),
+      hooks: { resume: (info) => infos.push(info) },
     });
 
     await vi.waitFor(() => expect(infos).toHaveLength(1));
@@ -130,8 +130,8 @@ describe("onResume", () => {
     const infos: SSEResumeInfo[] = [];
     const client = new SSEClient({
       url: "/s",
-      resumeFrom: "5",
-      onResume: (info) => infos.push(info),
+      resume: { from: "5" },
+      hooks: { resume: (info) => infos.push(info) },
     });
 
     await vi.waitFor(() => expect(infos).toHaveLength(1));

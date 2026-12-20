@@ -13,10 +13,8 @@ describe("createMockSSEFetch", () => {
 
     const client = new SSEClient({
       url: "/push/subscribe",
-      body: [{ subscribeType: "SEWAGE" }],
-      headers: { token: "tk" },
-      fetch: mock.fetch,
-      reconnectOnEnd: false,
+      request: { body: [{ subscribeType: "SEWAGE" }], headers: { token: "tk" }, fetch: mock.fetch },
+      stream: { reconnectOnEnd: false },
       parse: (raw: string) => JSON.parse(raw),
     });
 
@@ -44,10 +42,9 @@ describe("createMockSSEFetch", () => {
 
     const client = new SSEClient({
       url: "/s",
-      fetch: mock.fetch,
+      request: { fetch: mock.fetch },
       parse: (raw: string) => JSON.parse(raw),
-      retryBaseDelay: 10,
-      maxRetry: 1,
+      retry: { baseDelay: 10, max: 1 },
     });
     const seen: unknown[] = [];
     client.on("ALARM", payload => {
@@ -65,7 +62,7 @@ describe("createMockSSEFetch", () => {
 
   it("keeps a subscription open until close()", async () => {
     const mock = createMockSSEFetch({ script: [{ event: "PING", data: 1 }], keepOpen: true });
-    const client = new SSEClient({ url: "/s", fetch: mock.fetch });
+    const client = new SSEClient({ url: "/s", request: { fetch: mock.fetch } });
     let pings = 0;
     client.on("PING", () => {
       pings += 1;
@@ -91,8 +88,8 @@ describe("createMockSSEFetch", () => {
     const mock = createMockSSEFetch({ script: [{ id: "1", event: "NOTE", data: "a\nb" }] });
     const client = new SSEClient({
       url: "/s",
-      fetch: mock.fetch,
-      reconnectOnEnd: false,
+      request: { fetch: mock.fetch },
+      stream: { reconnectOnEnd: false },
       parse: (raw: string) => raw,
     });
     const payloads: string[] = [];

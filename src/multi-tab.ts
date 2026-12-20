@@ -1,6 +1,6 @@
 import { SSEClient, type SSEClientOptions } from "./client.js";
+import { Emitter, StreamBus, type StreamSubscriptions } from "./emitter.js";
 import { SSEError, type SSEErrorKind } from "./errors.js";
-import { normalizeOptions } from "./options.js";
 import { deriveShareKey } from "./share.js";
 import type {
   SSECloseReason,
@@ -77,47 +77,17 @@ export interface MultiTabSSEDeps {
  * - `parse` must return structured-cloneable data (JSON does); a payload that
  *   cannot be cloned is delivered to the leader only.
  * - `onOpen` fires on the leader only: a `Response` cannot be relayed.
+ *
+ * Subscriptions are the shared `StreamSubscriptions` surface, the same one
+ * `SSEClient` and `createSharedSSEClient` expose.
  */
-export interface MultiTabSSE<E extends object = SSEEventMap> {
+export interface MultiTabSSE<E extends object = SSEEventMap> extends StreamSubscriptions<E> {
   readonly role: MultiTabRole;
   readonly status: SSEStatus;
   /** Resume point observed in this tab, relayed or owned. */
   readonly lastEventId: string;
   /** Real client on `leader`/`solo`, `null` on a follower. */
   readonly client: SSEClient<E> | null;
-  on: {
-    <K extends Extract<keyof E, string>>(
-      event: K,
-      handler: (data: E[K], message: SSEMessage) => void,
-    ): Unsubscribe;
-    (event: "*", handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
-    (event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
-  };
-  once: {
-    <K extends Extract<keyof E, string>>(
-      event: K,
-      handler: (data: E[K], message: SSEMessage) => void,
-    ): Unsubscribe;
-    (event: "*", handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
-    (event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe;
-  };
-  onMessage: (handler: (message: SSEMessage) => void) => Unsubscribe;
-  onStatus: (handler: (status: SSEStatus) => void) => Unsubscribe;
-  onError: (handler: (error: SSEError, attempt: number) => void) => Unsubscribe;
-  onClose: (handler: (reason: SSECloseReason) => void) => Unsubscribe;
-  /**
-   * The stream may not be continuous — relayed from the leader, or reported
-   * locally when this tab is promoted. A takeover leaves a window in which no tab
-   * was connected, so `reason: "promote"` is worth a snapshot refetch too.
-   */
-  onGap: (handler: (info: SSEGapInfo) => void) => Unsubscribe;
-  /** @deprecated Renamed to `onGap` to match `hooks.gap`. */
-  onSuspectGap: (handler: (info: SSEGapInfo) => void) => Unsubscribe;
-  /**
-   * Resume verification, relayed from the tab that owns the connection. A follower
-   * cannot answer this itself: its resume point is relayed, not observed.
-   */
-  onResume: (handler: (info: SSEResumeInfo) => void) => Unsubscribe;
   /** Role changes, e.g. a follower being promoted when the leader tab goes away. */
   onRole: (handler: (role: MultiTabRole) => void) => Unsubscribe;
   /** Start the connection on the tab that owns it; a no-op elsewhere. */
@@ -126,11 +96,32 @@ export interface MultiTabSSE<E extends object = SSEEventMap> {
   close: () => void;
 }
 
+type SerializedError = {
+  message: string;
+  kind: SSEErrorKind;
+  status?: number;
+  retryable: boolean;
+};
+
+const serializeError = (error: SSEError): SerializedError => ({
+  message: error.message,
+  kind: error.kind,
+  status: error.status,
+  retryable: error.retryable,
+});
+
+const deserializeError = (error: SerializedError): SSEError =>
+  new SSEError(error.message, {
+    kind: error.kind,
+    status: error.status,
+    retryable: error.retryable,
+  });
+
 type Envelope =
   | { k: "message"; m: SSEMessage }
   | { k: "status"; s: SSEStatus }
-  | { k: "error"; e: { message: string; kind: SSEErrorKind; status?: number; retryable: boolean } }
-  | { k: "close"; r: SSECloseReason }
+  | { k: "error"; e: SerializedError; a?: number }
+  | { k: "close"; r: SSECloseReason; e?: SerializedError }
   | { k: "gap"; g: SSEGapInfo }
   | { k: "resume"; r: SSEResumeInfo };
 
@@ -138,73 +129,32 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
   options: MultiTabSSEOptions,
   deps: MultiTabSSEDeps = {},
 ): MultiTabSSE<E> {
-  const { channel: channelOption, ...rest } = options;
-  // Flatten once: the relay bus owns the hooks, the client gets the rest.
-  const resolved = normalizeOptions(rest);
-  const {
-    onMessage: userOnMessage,
-    onStatus: userOnStatus,
-    onError: userOnError,
-    onClose: userOnClose,
-    onSuspectGap: userOnSuspectGap,
-    onResume: userOnResume,
-    ...clientOptions
-  } = resolved;
-
+  const { channel: channelOption, ...clientOptions } = options;
+  const userHooks = clientOptions.hooks ?? {};
   const reportHandlerError = (error: unknown) => {
-    if (clientOptions.onHandlerError) {
-      clientOptions.onHandlerError(error);
+    if (userHooks.handlerError) {
+      userHooks.handlerError(error);
       return;
     }
     console.error("[sse-client] a callback threw", error);
   };
 
-  const safe = <A extends unknown[]>(handler: (...args: A) => void, ...args: A) => {
-    try {
-      handler(...args);
-    } catch (error) {
-      reportHandlerError(error);
-    }
-  };
-
   // ---------------------------------------------------------------------------
   // Local bus: identical for leader, follower and solo, so `on()` never depends
-  // on which role this tab happens to hold.
+  // on which role this tab happens to hold. It is the same bus `SSEClient` uses.
   // ---------------------------------------------------------------------------
 
-  const messageHandlers = new Set<(message: SSEMessage) => void>();
-  const statusHandlers = new Set<(status: SSEStatus) => void>();
-  const errorHandlers = new Set<(error: SSEError, attempt: number) => void>();
-  const closeHandlers = new Set<(reason: SSECloseReason) => void>();
-  const gapHandlers = new Set<(info: SSEGapInfo) => void>();
-  const resumeHandlers = new Set<(info: SSEResumeInfo) => void>();
-  const roleHandlers = new Set<(role: MultiTabRole) => void>();
-  const eventHandlers = new Map<string, Set<(data: unknown, message: SSEMessage) => void>>();
+  const bus = new StreamBus<E>(reportHandlerError);
+  const roles = new Emitter<{ role: [MultiTabRole] }>(reportHandlerError);
 
   let status: SSEStatus = "idle";
-  let lastId = resolved.resumeFrom ?? "";
+  let lastId = clientOptions.resume?.from ?? "";
 
   const emitMessage = (message: SSEMessage): void => {
     if (message.id) {
       lastId = message.id;
     }
-    for (const handler of [...messageHandlers]) {
-      safe(handler, message);
-    }
-    const named = eventHandlers.get(message.event);
-    if (named) {
-      for (const handler of [...named]) {
-        safe(handler, message.data, message);
-      }
-    }
-    if (message.event !== "*") {
-      const wildcard = eventHandlers.get("*");
-      if (wildcard) {
-        for (const handler of [...wildcard]) {
-          safe(handler, message.data, message);
-        }
-      }
-    }
+    bus.dispatch(message);
   };
 
   const emitStatus = (next: SSEStatus): void => {
@@ -212,56 +162,36 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
       return;
     }
     status = next;
-    for (const handler of [...statusHandlers]) {
-      safe(handler, next);
-    }
+    bus.emit("status", next);
   };
 
-  const emitError = (error: SSEError, attempt: number): void => {
-    for (const handler of [...errorHandlers]) {
-      safe(handler, error, attempt);
-    }
-  };
+  const emitError = (error: SSEError, attempt: number): void => bus.emit("error", error, attempt);
+  const emitClose = (reason: SSECloseReason, error?: SSEError): void =>
+    bus.emit("close", reason, error);
+  const emitGap = (info: SSEGapInfo): void => bus.emit("gap", info);
+  const emitResume = (info: SSEResumeInfo): void => bus.emit("resume", info);
 
-  const emitClose = (reason: SSECloseReason): void => {
-    for (const handler of [...closeHandlers]) {
-      safe(handler, reason);
-    }
-  };
-
-  const emitGap = (info: SSEGapInfo): void => {
-    for (const handler of [...gapHandlers]) {
-      safe(handler, info);
-    }
-  };
-
-  const emitResume = (info: SSEResumeInfo): void => {
-    for (const handler of [...resumeHandlers]) {
-      safe(handler, info);
-    }
-  };
-
-  if (userOnMessage) messageHandlers.add(userOnMessage);
-  if (userOnStatus) statusHandlers.add(userOnStatus);
-  if (userOnError) errorHandlers.add(userOnError);
-  if (userOnClose) closeHandlers.add(userOnClose);
-  if (userOnSuspectGap) gapHandlers.add(userOnSuspectGap);
-  if (userOnResume) resumeHandlers.add(userOnResume);
+  if (userHooks.message) bus.onMessage(userHooks.message);
+  if (userHooks.status) bus.onStatus(userHooks.status);
+  if (userHooks.error) bus.onError(userHooks.error);
+  if (userHooks.close) bus.onClose(userHooks.close);
+  if (userHooks.gap) bus.onGap(userHooks.gap);
+  if (userHooks.resume) bus.onResume(userHooks.resume);
 
   // ---------------------------------------------------------------------------
   // Platform pieces
   // ---------------------------------------------------------------------------
 
-  const channelName = channelOption ?? `sse-client:${deriveShareKey(rest)}`;
+  const channelName = channelOption ?? `sse-client:${deriveShareKey(clientOptions)}`;
 
   const locks = typeof navigator !== "undefined" ? (navigator.locks ?? null) : null;
   const requestLock =
     deps.requestLock !== undefined
       ? deps.requestLock
       : locks
-        // The DOM signature infers `Promise<Promise<void>>` when the callback is
-        // itself async; the lock is released when that inner promise settles.
-        ? (name: string, hold: () => Promise<void>) =>
+        ? // The DOM signature infers `Promise<Promise<void>>` when the callback is
+          // itself async; the lock is released when that inner promise settles.
+          (name: string, hold: () => Promise<void>) =>
             locks.request(name, () => hold()) as unknown as Promise<void>
         : null;
 
@@ -290,9 +220,7 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
       everFollower = true;
     }
     role = next;
-    for (const handler of [...roleHandlers]) {
-      safe(handler, next);
-    }
+    roles.emit("role", next);
   };
 
   /**
@@ -338,39 +266,35 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
       ...clientOptions,
       // Resume from what the tab saw before taking over, which is the point of
       // the relay: the new leader does not restart from the server's "now".
-      resumeFrom: lastId || clientOptions.resumeFrom,
+      resume: { ...clientOptions.resume, from: lastId || clientOptions.resume?.from },
       autoStart: false,
-      onStatus: (next) => {
-        emitStatus(next);
-        post({ k: "status", s: next });
-      },
-      onError: (error, attempt) => {
-        emitError(error, attempt);
-        post({
-          k: "error",
-          e: {
-            message: error.message,
-            kind: error.kind,
-            status: error.status,
-            retryable: error.retryable,
-          },
-        });
-      },
-      onMessage: (message) => {
-        emitMessage(message);
-        post({ k: "message", m: message });
-      },
-      onClose: (reason) => {
-        emitClose(reason);
-        post({ k: "close", r: reason });
-      },
-      onSuspectGap: (info) => {
-        emitGap(info);
-        post({ k: "gap", g: info });
-      },
-      onResume: (info) => {
-        emitResume(info);
-        post({ k: "resume", r: info });
+      hooks: {
+        open: userHooks.open,
+        handlerError: userHooks.handlerError,
+        status: (next) => {
+          emitStatus(next);
+          post({ k: "status", s: next });
+        },
+        error: (error, attempt) => {
+          emitError(error, attempt);
+          post({ k: "error", e: serializeError(error), a: attempt });
+        },
+        message: (message) => {
+          emitMessage(message);
+          post({ k: "message", m: message });
+        },
+        close: (reason, error) => {
+          emitClose(reason, error);
+          post(error ? { k: "close", r: reason, e: serializeError(error) } : { k: "close", r: reason });
+        },
+        gap: (info) => {
+          emitGap(info);
+          post({ k: "gap", g: info });
+        },
+        resume: (info) => {
+          emitResume(info);
+          post({ k: "resume", r: info });
+        },
       },
     });
     // Taking over means nobody was connected until this tab got the lock: the
@@ -391,12 +315,16 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
     client = new SSEClient<E>({
       ...clientOptions,
       autoStart: false,
-      onStatus: emitStatus,
-      onError: emitError,
-      onMessage: emitMessage,
-      onClose: emitClose,
-      onSuspectGap: emitGap,
-      onResume: emitResume,
+      hooks: {
+        open: userHooks.open,
+        handlerError: userHooks.handlerError,
+        status: emitStatus,
+        error: emitError,
+        message: emitMessage,
+        close: emitClose,
+        gap: emitGap,
+        resume: emitResume,
+      },
     });
     if (wanted) {
       client.start();
@@ -412,17 +340,10 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
         emitStatus(envelope.s);
         break;
       case "error":
-        emitError(
-          new SSEError(envelope.e.message, {
-            kind: envelope.e.kind,
-            status: envelope.e.status,
-            retryable: envelope.e.retryable,
-          }),
-          0,
-        );
+        emitError(deserializeError(envelope.e), envelope.a ?? 0);
         break;
       case "close":
-        emitClose(envelope.r);
+        emitClose(envelope.r, envelope.e ? deserializeError(envelope.e) : undefined);
         break;
       case "gap":
         emitGap(envelope.g);
@@ -466,34 +387,6 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
     becomeSolo();
   }
 
-  const on = (event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe => {
-    let handlers = eventHandlers.get(event);
-    if (!handlers) {
-      handlers = new Set();
-      eventHandlers.set(event, handlers);
-    }
-    const set = handlers;
-    set.add(handler);
-    return () => {
-      set.delete(handler);
-    };
-  };
-
-  const once = (event: string, handler: (data: unknown, message: SSEMessage) => void): Unsubscribe => {
-    const off = on(event, (data, message) => {
-      off();
-      handler(data, message);
-    });
-    return off;
-  };
-
-  const onGap = (handler: (info: SSEGapInfo) => void): Unsubscribe => {
-    gapHandlers.add(handler);
-    return () => {
-      gapHandlers.delete(handler);
-    };
-  };
-
   return {
     get role() {
       return role;
@@ -507,46 +400,15 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
     get client() {
       return client;
     },
-    on: on as MultiTabSSE<E>["on"],
-    once: once as MultiTabSSE<E>["once"],
-    onMessage(handler) {
-      messageHandlers.add(handler);
-      return () => {
-        messageHandlers.delete(handler);
-      };
-    },
-    onStatus(handler) {
-      statusHandlers.add(handler);
-      return () => {
-        statusHandlers.delete(handler);
-      };
-    },
-    onError(handler) {
-      errorHandlers.add(handler);
-      return () => {
-        errorHandlers.delete(handler);
-      };
-    },
-    onClose(handler) {
-      closeHandlers.add(handler);
-      return () => {
-        closeHandlers.delete(handler);
-      };
-    },
-    onGap,
-    onSuspectGap: onGap,
-    onResume(handler) {
-      resumeHandlers.add(handler);
-      return () => {
-        resumeHandlers.delete(handler);
-      };
-    },
-    onRole(handler) {
-      roleHandlers.add(handler);
-      return () => {
-        roleHandlers.delete(handler);
-      };
-    },
+    on: bus.on,
+    once: bus.once,
+    onMessage: bus.onMessage,
+    onStatus: bus.onStatus,
+    onError: bus.onError,
+    onClose: bus.onClose,
+    onGap: bus.onGap,
+    onResume: bus.onResume,
+    onRole: (handler) => roles.on("role", handler),
     start() {
       wanted = true;
       client?.start();
@@ -562,14 +424,8 @@ export function createMultiTabSSE<E extends object = SSEEventMap>(
       channel = null;
       releaseLock?.();
       releaseLock = null;
-      messageHandlers.clear();
-      statusHandlers.clear();
-      errorHandlers.clear();
-      closeHandlers.clear();
-      gapHandlers.clear();
-      resumeHandlers.clear();
-      roleHandlers.clear();
-      eventHandlers.clear();
+      bus.clear();
+      roles.clear();
     },
   };
 }

@@ -99,7 +99,12 @@ describe("createFanout", () => {
         { event: "ALARM", data: { level: "low" }, id: "2" },
       ],
     });
-    const client = new SSEClient({ url: "/push", fetch: mock.fetch, reconnectOnEnd: false, parse: (raw: string) => JSON.parse(raw) });
+    const client = new SSEClient({
+      url: "/push",
+      request: { fetch: mock.fetch },
+      stream: { reconnectOnEnd: false },
+      parse: (raw: string) => JSON.parse(raw),
+    });
     const fanout = client.fanout();
 
     expect(client.fanout()).toBe(fanout);

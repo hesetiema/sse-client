@@ -255,79 +255,6 @@ export interface SSEClientOptions {
   hooks?: HookOptions;
   /** Connect in the constructor, defaults to true. */
   autoStart?: boolean;
-
-  // -------------------------------------------------------------------------
-  // Deprecated flat aliases, kept for one minor version.
-  //
-  // They are normalised into the groups above; a grouped value wins when both
-  // are set. `flags` and `onOverflow` are gone rather than deprecated: see the
-  // changelog for the migration.
-  // -------------------------------------------------------------------------
-
-  /** @deprecated use `request.method` */
-  method?: RequestOptions["method"];
-  /** @deprecated use `request.body` */
-  body?: unknown;
-  /** @deprecated use `request.headers` */
-  headers?: RequestOptions["headers"];
-  /** @deprecated use `request.credentials` */
-  credentials?: RequestCredentials;
-  /** @deprecated use `request.fetch` */
-  fetch?: FetchLike;
-  /** @deprecated use `resume.from` */
-  resumeFrom?: string;
-  /** @deprecated use `resume.persist` */
-  persistKey?: string | boolean;
-  /** @deprecated use `resume.storage` */
-  persistStorage?: ResumeStorage | null;
-  /** @deprecated use `stream.idleTimeout` */
-  idleTimeout?: number;
-  /** @deprecated use `stream.rotate` */
-  rotateInterval?: number;
-  /** @deprecated use `stream.rotate.mode` */
-  rotateMode?: RotateOptions["mode"];
-  /** @deprecated use `stream.rotate.timeout` */
-  rotateTimeout?: number;
-  /** @deprecated use `stream.pauseWhenHidden` */
-  pauseWhenHidden?: boolean;
-  /** @deprecated use `stream.endSignal` */
-  endSignal?: string;
-  /** @deprecated use `stream.events` */
-  events?: string[];
-  /** @deprecated use `stream.reconnectOnEnd` */
-  reconnectOnEnd?: boolean;
-  /** @deprecated use `stream.strictContentType` */
-  strictContentType?: boolean;
-  /** @deprecated use `retry.max` */
-  maxRetry?: number;
-  /** @deprecated use `retry.baseDelay` */
-  retryBaseDelay?: number;
-  /** @deprecated use `retry.maxDelay` */
-  retryMaxDelay?: number;
-  /** @deprecated use `retry.stableAfter` */
-  stableAfter?: number;
-  /** @deprecated use `limits.maxBufferSize` */
-  maxBufferSize?: number;
-  /** @deprecated use `limits.overflowPolicy` */
-  overflowPolicy?: OverflowPolicy;
-  /** @deprecated use `limits.yieldEvery` */
-  yieldEvery?: number;
-  /** @deprecated use `hooks.open` */
-  onOpen?: HookOptions["open"];
-  /** @deprecated use `hooks.message` */
-  onMessage?: HookOptions["message"];
-  /** @deprecated use `hooks.status` */
-  onStatus?: HookOptions["status"];
-  /** @deprecated use `hooks.error` */
-  onError?: HookOptions["error"];
-  /** @deprecated use `hooks.close` */
-  onClose?: HookOptions["close"];
-  /** @deprecated use `hooks.gap` */
-  onSuspectGap?: HookOptions["gap"];
-  /** @deprecated use `hooks.resume` */
-  onResume?: HookOptions["resume"];
-  /** @deprecated use `hooks.handlerError` */
-  onHandlerError?: HookOptions["handlerError"];
 }
 
 /**
@@ -371,22 +298,11 @@ export interface ResolvedSSEClientOptions {
   onStatus?: (status: SSEStatus) => void;
   onError?: (error: SSEError, attempt: number) => void;
   onClose?: (reason: SSECloseReason, error?: SSEError) => void;
-  onSuspectGap?: (info: SSEGapInfo) => void;
+  onGap?: (info: SSEGapInfo) => void;
   onResume?: (info: SSEResumeInfo) => void;
 }
 
-/** Grouped value wins; the flat alias is only a fallback. */
-function pick<T>(grouped: T | undefined, flat: T | undefined): T | undefined {
-  return grouped !== undefined ? grouped : flat;
-}
-
-/**
- * Flatten the grouped options into the single spelling the internals use.
- *
- * Idempotent by design: normalised options can be normalised again (the share
- * registry and the client both call it), and a grouped value always wins over a
- * deprecated alias.
- */
+/** Flatten the grouped options into the single shape the internals read. */
 export function normalizeOptions(options: SSEClientOptions): ResolvedSSEClientOptions {
   const request = options.request ?? {};
   const resume = options.resume ?? {};
@@ -401,41 +317,41 @@ export function normalizeOptions(options: SSEClientOptions): ResolvedSSEClientOp
 
   return {
     url: options.url,
-    method: pick(request.method, options.method),
-    body: pick(request.body, options.body),
-    headers: pick(request.headers, options.headers),
-    credentials: pick(request.credentials, options.credentials),
-    fetch: pick(request.fetch, options.fetch),
+    method: request.method,
+    body: request.body,
+    headers: request.headers,
+    credentials: request.credentials,
+    fetch: request.fetch,
     parse: options.parse,
-    resumeFrom: pick(resume.from, options.resumeFrom),
-    persistKey: pick(resume.persist, options.persistKey),
-    persistStorage: pick(resume.storage, options.persistStorage),
+    resumeFrom: resume.from,
+    persistKey: resume.persist,
+    persistStorage: resume.storage,
     dedupe: resume.dedupe,
-    idleTimeout: pick(stream.idleTimeout, options.idleTimeout),
-    rotateInterval: pick(rotate?.interval, options.rotateInterval),
-    rotateMode: pick(rotate?.mode, options.rotateMode),
-    rotateTimeout: pick(rotate?.timeout, options.rotateTimeout),
+    idleTimeout: stream.idleTimeout,
+    rotateInterval: rotate?.interval,
+    rotateMode: rotate?.mode,
+    rotateTimeout: rotate?.timeout,
     retry: policy,
-    maxRetry: pick(knobs?.max, options.maxRetry),
-    retryBaseDelay: pick(knobs?.baseDelay, options.retryBaseDelay),
-    retryMaxDelay: pick(knobs?.maxDelay, options.retryMaxDelay),
-    stableAfter: pick(knobs?.stableAfter, options.stableAfter),
-    reconnectOnEnd: pick(stream.reconnectOnEnd, options.reconnectOnEnd),
-    strictContentType: pick(stream.strictContentType, options.strictContentType),
-    endSignal: pick(stream.endSignal, options.endSignal),
-    events: pick(stream.events, options.events),
-    pauseWhenHidden: pick(stream.pauseWhenHidden, options.pauseWhenHidden),
-    maxBufferSize: pick(limits.maxBufferSize, options.maxBufferSize),
-    overflowPolicy: pick(limits.overflowPolicy, options.overflowPolicy),
-    yieldEvery: pick(limits.yieldEvery, options.yieldEvery),
+    maxRetry: knobs?.max,
+    retryBaseDelay: knobs?.baseDelay,
+    retryMaxDelay: knobs?.maxDelay,
+    stableAfter: knobs?.stableAfter,
+    reconnectOnEnd: stream.reconnectOnEnd,
+    strictContentType: stream.strictContentType,
+    endSignal: stream.endSignal,
+    events: stream.events,
+    pauseWhenHidden: stream.pauseWhenHidden,
+    maxBufferSize: limits.maxBufferSize,
+    overflowPolicy: limits.overflowPolicy,
+    yieldEvery: limits.yieldEvery,
     autoStart: options.autoStart,
-    onHandlerError: pick(hooks.handlerError, options.onHandlerError),
-    onOpen: pick(hooks.open, options.onOpen),
-    onMessage: pick(hooks.message, options.onMessage),
-    onStatus: pick(hooks.status, options.onStatus),
-    onError: pick(hooks.error, options.onError),
-    onClose: pick(hooks.close, options.onClose),
-    onSuspectGap: pick(hooks.gap, options.onSuspectGap),
-    onResume: pick(hooks.resume, options.onResume),
+    onHandlerError: hooks.handlerError,
+    onOpen: hooks.open,
+    onMessage: hooks.message,
+    onStatus: hooks.status,
+    onError: hooks.error,
+    onClose: hooks.close,
+    onGap: hooks.gap,
+    onResume: hooks.resume,
   };
 }

@@ -6,6 +6,41 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-21
+
+Breaking API cleanup and internal modularisation.
+
+### Removed
+
+- Removed all `@deprecated` flat option aliases from `SSEClientOptions`; use the grouped
+  options (`request`, `resume`, `retry`, `stream`, `limits`, `hooks`).
+- Removed deprecated helpers and aliases: `acquireSSEClient`, `SharedSSEHandle`,
+  `useSharedSSEClient`, `onSuspectGap`, and `useSSE({ shared })`. Use
+  `createSharedSSEClient`, `onGap` / `hooks.gap`, and `useSharedSSE` instead.
+
+### Changed
+
+- Internal refactor of `SSEClient` into focused modules: `ConnectionState` (explicit status
+  and single `AbortCause` slot), `Transport` (HTTP request/response validation and body
+  pumping), `RetryController`, `ResumeCursor`, `Lifecycle`, `Watchdog`, and `StreamBus` /
+  `Emitter`.
+- `createMultiTabSSE` and `createSharedSSEClient` now share the `StreamSubscriptions` /
+  `ConnectionSubscriptions` interfaces and `StreamBus` delivery semantics with `SSEClient`.
+- Extracted `createVueScope` in `vue.ts` so `useSSE` and `useSharedSSE` share ref,
+  subscription tracking, and teardown logic; removed `useSharedSSEImpl`.
+- Switched `share.test.ts` and `vue.test.ts` off white-box `.bus.dispatch` calls and added
+  unit tests for `emitter`, `state`, `retry`, `cursor`, `watchdog`, and `decode`.
+
+### Fixed
+
+- Suspending a client while an idle timeout or rotation fires no longer leaves a stale flag
+  that could be misread on the next attempt; `suspend` now takes precedence in the single
+  `AbortCause` slot.
+- Discarding an overlap-rotation candidate clears only the `handover` cause instead of
+  clearing unrelated abort causes.
+- `createMultiTabSSE` now forwards the `error` argument to `onClose` listeners and the
+  `attempt` count to `onError` listeners on both the leader and follower tabs.
+
 ## [0.2.1] — 2026-12-20
 
 Safer resume points, and a way for a freshly opened page to replay a run from the start.
@@ -209,7 +244,8 @@ Reconnects now report whether any events were missed.
   `Last-Event-ID` resume, idle watchdog, scheduled rotation, pluggable retry policy and
   the optional Vue 3 entry point.
 
-[Unreleased]: https://github.com/hesetiema/sse-client/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/hesetiema/sse-client/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/hesetiema/sse-client/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/hesetiema/sse-client/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hesetiema/sse-client/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/hesetiema/sse-client/compare/v0.1.3...v0.1.4

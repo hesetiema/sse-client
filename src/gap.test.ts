@@ -48,7 +48,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("onSuspectGap", () => {
+describe("onGap", () => {
   it("reports a reconnect once, with the resume point it will send", async () => {
     const fetchMock = vi
       .fn()
@@ -62,7 +62,7 @@ describe("onSuspectGap", () => {
     const client = new SSEClient({
       url: "/s",
       retry: () => 0,
-      onSuspectGap: (info) => gaps.push(info),
+      hooks: { gap: (info) => gaps.push(info) },
     });
 
     await vi.waitFor(() => expect(gaps).toHaveLength(1));
@@ -89,7 +89,7 @@ describe("onSuspectGap", () => {
     const client = new SSEClient({
       url: "/s",
       retry: () => 0,
-      onSuspectGap: (info) => gaps.push(info),
+      hooks: { gap: (info) => gaps.push(info) },
     });
 
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
@@ -109,9 +109,8 @@ describe("onSuspectGap", () => {
     const gaps: SSEGapInfo[] = [];
     const client = new SSEClient({
       url: "/s",
-      maxBufferSize: 8,
-      overflowPolicy: "drop",
-      onSuspectGap: (info) => gaps.push(info),
+      limits: { maxBufferSize: 8, overflowPolicy: "drop" },
+      hooks: { gap: (info) => gaps.push(info) },
     });
 
     await vi.waitFor(() => expect(client.dropped).toBe(1));
@@ -126,7 +125,7 @@ describe("onSuspectGap", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const client = new SSEClient({ url: "/s", resumeFrom: "1" });
+    const client = new SSEClient({ url: "/s", resume: { from: "1" } });
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
 
     client.setResumePoint("99");

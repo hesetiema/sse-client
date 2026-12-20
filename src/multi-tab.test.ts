@@ -154,7 +154,7 @@ describe("createMultiTabSSE", () => {
     const roles: MultiTabRole[] = [];
     const gaps: SSEGapInfo[] = [];
     follower.onRole((role) => roles.push(role));
-    follower.onSuspectGap((info) => gaps.push(info));
+    follower.onGap((info) => gaps.push(info));
 
     leader.start();
     await vi.waitFor(() => expect(follower.lastEventId).toBe("41"));
@@ -187,7 +187,7 @@ describe("createMultiTabSSE", () => {
     const follower = newTab(channel, locks, { autoStart: false });
 
     const gaps: SSEGapInfo[] = [];
-    follower.onSuspectGap((info) => gaps.push(info));
+    follower.onGap((info) => gaps.push(info));
 
     leader.start();
     await vi.waitFor(() => expect(gaps).toHaveLength(1));
@@ -288,5 +288,36 @@ describe("createMultiTabSSE", () => {
     expect(floor1.role).toBe("leader");
     expect(floor2.role).toBe("leader");
     expect(floor1Peer.role).toBe("follower");
+  });
+
+  it("relays error attempt and close error to followers", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response("unauthorized", { status: 401 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const requestLock = createFakeLocks();
+    const createChannel = (name: string) => new BroadcastChannel(name);
+    const leader = createMultiTabSSE(
+      { url: "/s", channel: "relay-errors" },
+      { requestLock, createChannel },
+    );
+    const follower = createMultiTabSSE(
+      { url: "/s", channel: "relay-errors" },
+      { requestLock, createChannel },
+    );
+    opened.push(leader.close, follower.close);
+
+    const followerErrors: { status?: number; attempt: number }[] = [];
+    const followerCloses: { reason: string; status?: number }[] = [];
+    follower.onError((error, attempt) => {
+      followerErrors.push({ status: error.status, attempt });
+    });
+    follower.onClose((reason, error) => {
+      followerCloses.push({ reason, status: error?.status });
+    });
+
+    await vi.waitFor(() => {
+      expect(followerErrors).toEqual([{ status: 401, attempt: 1 }]);
+      expect(followerCloses).toEqual([{ reason: "error", status: 401 }]);
+    });
   });
 });
