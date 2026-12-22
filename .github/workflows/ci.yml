@@ -44,3 +44,37 @@ jobs:
           node demo/server.mjs &
           sleep 2
           pnpm demo:smoke
+
+  # Real-browser integration: headless Chrome/Chromium via CDP against the demo
+  # server and the correct/broken Nginx gateway configs. This is the only job that
+  # exercises visibility, network emulation and an actual streaming gateway.
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # The CDP drivers use Node's built-in WebSocket (Node 22+).
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+
+      - name: Install Nginx
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nginx
+
+      - name: Browser matrix (Chromium)
+        run: |
+          node demo/server.mjs &
+          sudo nginx -p "$PWD/demo" -c nginx.conf
+          sleep 2
+          curl -fsS http://127.0.0.1:8787/health
+          pnpm demo:smoke
+          pnpm demo:matrix
+          pnpm demo:consumers

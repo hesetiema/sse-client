@@ -1,12 +1,9 @@
+import { BackpressureController } from "./backpressure.js";
 import { SSEError, toSSEError } from "./errors.js";
 import { StreamBus, type ConnectionSubscriptions } from "./emitter.js";
 import { ResumeCursor } from "./cursor.js";
 import { createFanout, type SseFanout } from "./fanout.js";
-import {
-  createMessageIterator,
-  type BackpressureWaiter,
-  type SSEMessagesOptions,
-} from "./iterable.js";
+import { createMessageIterator, type SSEMessagesOptions } from "./iterable.js";
 import { Lifecycle } from "./lifecycle.js";
 import {
   normalizeOptions,
@@ -23,7 +20,7 @@ import { deriveResumeKey, resolveResumeStorage } from "./resume.js";
 import { RetryController } from "./retry.js";
 import { ConnectionState, type SuspendReason } from "./state.js";
 import { Watchdog } from "./watchdog.js";
-import { Transport, discardBody, pump, resolveBodyOptionSync } from "./transport.js";
+import { Transport, discardBody, pump } from "./transport.js";
 import type {
   SSECloseReason,
   SSEEventMap,
@@ -85,7 +82,7 @@ export class SSEClient<E extends object = SSEEventMap> implements ConnectionSubs
   /** Memoised so repeated `fanout()` calls share one `"*"` subscription. */
   private fanoutInstance: SseFanout | null = null;
   private readonly pluginTeardowns = new Set<Unsubscribe>();
-  private readonly backpressureWaiters = new Set<BackpressureWaiter>();
+  private readonly backpressure: BackpressureController;
 
   /** Whether the connection loop is on the stack (it outlives `close()` until it unwinds). */
   private running = false;
@@ -128,7 +125,8 @@ export class SSEClient<E extends object = SSEEventMap> implements ConnectionSubs
         : deriveResumeKey({
             url: resolved.url,
             method: resolved.method,
-            body: resolveBodyOptionSync(resolved.body),
+            body: resolved.body,
+            subscriptionKey: resolved.subscriptionKey,
           })
       : null;
     this.cursor = new ResumeCursor(
@@ -167,6 +165,11 @@ export class SSEClient<E extends object = SSEEventMap> implements ConnectionSubs
         this.machine.abortWith("rotate");
         this.attemptController?.abort();
       },
+    });
+
+    this.backpressure = new BackpressureController({
+      suspendIdle: () => this.watchdog.clearIdle(),
+      resumeIdle: () => this.watchdog.armIdle(),
     });
 
     this.lifecycle = new Lifecycle({
@@ -378,22 +381,17 @@ export class SSEClient<E extends object = SSEEventMap> implements ConnectionSubs
    * terminal `SSEError` when the connection ends due to an error.
    */
   messages(options?: SSEMessagesOptions): AsyncIterableIterator<SSEMessage> {
+    const isClosed = () => this.closed;
     return createMessageIterator(
       {
         get closed() {
-          return this._client.closed;
+          return isClosed();
         },
-        _client: this,
         onMessage: (handler) => this.onMessage(handler),
         onClose: (handler) => this.onClose(handler),
         close: () => this.close(),
-        registerBackpressure: (waiter) => {
-          this.backpressureWaiters.add(waiter);
-          return () => {
-            this.backpressureWaiters.delete(waiter);
-          };
-        },
-      } as Parameters<typeof createMessageIterator>[0] & { _client: SSEClient<E> },
+        registerBackpressure: (waiter) => this.backpressure.register(waiter),
+      },
       options,
     );
   }
@@ -583,7 +581,7 @@ export class SSEClient<E extends object = SSEEventMap> implements ConnectionSubs
             return this.drainStalled(signal, yieldEvery);
           }
           this.reportOverflow();
-          return this.waitForBackpressure(signal) ?? undefined;
+          return this.backpressure.wait(signal) ?? undefined;
         },
         end: (text) => {
           this.parser.feed(text);
@@ -600,58 +598,16 @@ export class SSEClient<E extends object = SSEEventMap> implements ConnectionSubs
       await this.yieldToEventLoop(signal);
       this.parser.feed("", yieldEvery);
       this.reportOverflow();
-      const pause = this.waitForBackpressure(signal);
+      const pause = this.backpressure.wait(signal);
       if (pause) {
         await pause;
       }
     }
     this.reportOverflow();
-    const pause = this.waitForBackpressure(signal);
+    const pause = this.backpressure.wait(signal);
     if (pause) {
       await pause;
     }
-  }
-
-  /**
-   * When any `messages({ overflowPolicy: "pause" })` consumer is full, pause
-   * `pump()` before the next `reader.read()` so backpressure propagates naturally
-   * through `ReadableStream` to the TCP receive window.
-   */
-  private waitForBackpressure(signal: AbortSignal): Promise<void> | null {
-    if (!this.backpressureWaiters.size) {
-      return null;
-    }
-    const pending: Promise<void>[] = [];
-    for (const waiter of this.backpressureWaiters) {
-      const promise = waiter();
-      if (promise) {
-        pending.push(promise);
-      }
-    }
-    if (!pending.length) {
-      return null;
-    }
-    // A deliberately paused consumer must not trigger the idle heartbeat watchdog.
-    this.watchdog.clearIdle();
-    return new Promise<void>((resolve, reject) => {
-      if (signal.aborted) {
-        reject(new DOMException("The operation was aborted.", "AbortError"));
-        return;
-      }
-      const onAbort = () => {
-        reject(new DOMException("The operation was aborted.", "AbortError"));
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      Promise.all(pending).then(() => {
-        signal.removeEventListener("abort", onAbort);
-        if (signal.aborted) {
-          reject(new DOMException("The operation was aborted.", "AbortError"));
-          return;
-        }
-        this.watchdog.armIdle();
-        resolve();
-      });
-    });
   }
 
   /**

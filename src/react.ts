@@ -48,9 +48,14 @@ export interface UseSSEReturn<E extends object = SSEEventMap> {
 /**
  * Thin React adapter for `SSEClient`.
  *
- * Inline option objects are safe: the connection is keyed by `deriveShareKey`
- * (`url`, `method`, `body`, `events`, `resume.dedupe`), so re-renders do not
- * tear down and reopen the stream unless the subscription actually changes.
+ * Inline option objects are safe for the subscription fields: the connection is keyed by
+ * `deriveShareKey` (`url`, `method`, `body`, `events`, `resume.dedupe`, `subscriptionKey`),
+ * so re-renders do not tear down and reopen the stream unless the subscription actually changes.
+ * Other options (`parse`, `retry`, `request.headers`, `stream`, `limits`) are read when the
+ * client is created; remount or change the subscription key to apply new values.
+ *
+ * Call `on` / `onGap` / `onResume` from `useEffect` (with the returned cleanup), not during
+ * render. Hooks are forwarded to the latest render's closures.
  *
  * ```tsx
  * const { status, lastEvent } = useSSE<{ ALARM: Alarm }>({
@@ -104,13 +109,18 @@ export function useSSE<E extends object = SSEEventMap>(
 
     let active = true;
     const latest = optionsRef.current;
-    const userHooks = latest.hooks ?? {};
 
     const instance = new SSEClient<E>({
       ...latest,
       autoStart: false,
       hooks: {
-        ...userHooks,
+        // Read every hook from the latest render so inline callbacks do not go
+        // stale when the subscription key stays the same.
+        open: (response) => optionsRef.current.hooks?.open?.(response),
+        close: (reason, err) => optionsRef.current.hooks?.close?.(reason, err),
+        gap: (info) => optionsRef.current.hooks?.gap?.(info),
+        resume: (info) => optionsRef.current.hooks?.resume?.(info),
+        handlerError: (err) => optionsRef.current.hooks?.handlerError?.(err),
         status: (next) => {
           if (active) setStatus(next);
           optionsRef.current.hooks?.status?.(next);
@@ -221,6 +231,11 @@ export interface UseSharedSSEReturn<E extends object = SSEEventMap> {
  * Multiple components describing the same subscription share one HTTP connection.
  * Setting `grace` (e.g. `grace: 5_000`) also absorbs React 18+ StrictMode double-mounts
  * and route transitions without tearing down and reopening the stream.
+ *
+ * Subscription fields (`url`, `method`, `body`, `events`, `resume.dedupe`,
+ * `subscriptionKey`) drive reconfiguration; if `body` is a function, pass
+ * `subscriptionKey` because key derivation never invokes it. Register event
+ * listeners from `useEffect` with the returned cleanup.
  *
  * ```tsx
  * const { status, lastEvent } = useSharedSSE({

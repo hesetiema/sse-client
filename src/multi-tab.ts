@@ -27,8 +27,9 @@ export interface MultiTabSSEOptions extends SSEClientOptions {
   /**
    * Broadcast channel name. Tabs that use the same name share one connection.
    * Defaults to a key derived with `deriveShareKey` (`url`, `method`, `body`,
-   * `events`, `resume.dedupe`), so two different subscriptions in the same
-   * browser never collide.
+   * `events`, `resume.dedupe`, `subscriptionKey`), so two different subscriptions
+   * in the same browser never collide. With a `body` factory, pass
+   * `subscriptionKey` or set `channel` explicitly.
    */
   channel?: string;
 }

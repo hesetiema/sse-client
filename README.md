@@ -32,9 +32,9 @@ client.on("ALARM", (alarm) => console.log(alarm.level));
 | Option | Problem |
 | --- | --- |
 | Native `EventSource` | No custom headers (so no auth token), GET only, no request body, no control over reconnects |
-| [`@microsoft/fetch-event-source`](https://github.com/Azure/fetch-event-source) | Archived. Non-2xx responses must be rejected by hand or it reconnects forever; fixed retry interval; does not keep `Last-Event-ID` |
+| [`@microsoft/fetch-event-source`](https://github.com/Azure/fetch-event-source) | Effectively unmaintained (last npm release 2.0.1 in 2021). Non-2xx responses must be rejected by hand or it reconnects forever; fixed retry interval; does not keep `Last-Event-ID` |
 
-The core client is about 6 kB min+gzip (about 9 kB for everything in the main entry).
+The core client is about 8.3 kB min+gzip (about 10.6 kB for everything in the main entry).
 It needs only `fetch` and `ReadableStream`.
 
 ## Contents
@@ -179,8 +179,17 @@ Easy mistakes:
   (`"drop-oldest" | "drop-newest" | "pause"`) controls *queue overflow* for a slow `for await`
   consumer.
 - **Shared connections share one `parse`.** The share key covers `url`, `method`, `body`,
-  `events` and `resume.dedupe`; whichever consumer creates the client first decides
-  `parse`. If two consumers decode differently, give them different keys.
+  `events`, `resume.dedupe` and `subscriptionKey`; whichever consumer creates the client first
+  decides `parse`. If two consumers decode differently, give them different keys.
+- **`body` factories are never called to derive a key.** Sharing, `resume.persist: true`, the
+  React/Vue hooks and `multi-tab` need a stable subscription identity without running user code
+  (async factories cannot be read synchronously, and signed payloads change every call). When
+  `request.body` is a function, pass `subscriptionKey` (e.g. `floor:${floorId}`), or an explicit
+  string `resume.persist` / `keyOf` / `channel`. Without one, key derivation throws a clear error
+  instead of silently merging unrelated subscriptions (0.3.0 and earlier did invoke sync factories
+  and collapsed async ones onto the same key).
+- **`presets.reliable` enables `resume.persist: true`**, so combining it with a `body` factory
+  also needs `subscriptionKey` (or a string `resume.persist`).
 - **`grace` only delays closing when *nobody* is listening.** It keeps an idle connection open for a few seconds after the last `close()` / unmount (so quick route changes don't reconnect). Changing the subscription itself (like switching a filter) always reconnects right away, so debounce fast inputs like sliders.
 - **`fanout()` keeps only the latest value per event**, not history.
 - **A ring buffer holds the last N items, not the last N seconds.**
@@ -288,6 +297,10 @@ Three built-in presets cover the most common cases — anything you pass always 
 | `presets.reliable(opts)` | Alarms / audit logs (no silent loss or duplicates) | `jsonParse`, `persist: true`, `dedupe: true`, `overflowPolicy: "close"`, `strictContentType: true`, `connectTimeout: 10s`, `idleTimeout: 45s`, `reconnectOnEnd: true` |
 | `presets.llm(opts)` | AI / LLM word-by-word streaming | `jsonParse`, `dedupe: true`, `endSignal: "[DONE]"`, `reconnectOnEnd: false`, `retry: { max: 3, baseDelay: 500, maxDelay: 5s }`, `connectTimeout: 15s`, `idleTimeout: 60s` |
 
+Presets merge grouped options shallowly: anything you pass overrides the same group's defaults, while
+untouched fields stay. Pass `retry: () => false` to disable retries explicitly. `presets.reliable`
+turns on `resume.persist: true`, so a `body` factory needs `subscriptionKey` (see the caveats above).
+
 ## API reference
 
 ### `new SSEClient(options)`
@@ -298,16 +311,17 @@ Only `url` is required. Options are grouped by what they affect.
 | --- | --- | --- |
 | `url` | — | Request URL, including any gateway prefix and query string |
 | `parse` | identity | Payload decoder. `jsonParse` (exported) falls back to the raw text when a frame is not JSON |
+| `subscriptionKey` | — | Explicit subscription identity for `deriveShareKey` / `deriveResumeKey`. Required when `request.body` is a function; keep it stable and include whatever changes the subscription |
 | `autoStart` | `true` | Connect in the constructor |
 | **`request`** | | |
 | `request.method` | `"POST"` | `"GET"` or `"POST"` |
-| `request.body` | — | Sent as JSON; strings, `Blob` and `FormData` pass through. A sync or async function is re-evaluated before every (re)connect — keep it pure |
+| `request.body` | — | Sent as JSON; strings, `Blob` and `FormData` pass through. A sync or async function is re-evaluated before every (re)connect — keep it pure. Key derivation never calls it: add `subscriptionKey` when sharing / persisting / using hooks with a body function |
 | `request.headers` | — | Object, or a (possibly async) function re-evaluated before every (re)connect |
 | `request.credentials` | `"same-origin"` | Use `"include"` for cross-origin cookie auth |
 | `request.fetch` | global `fetch` | Custom transport |
 | **`resume`** | | |
 | `resume.from` | — | `Last-Event-ID` for the first request |
-| `resume.persist` | — | Keep the resume point across reloads. `true` derives a storage key; a string is used as the key. Writes at most once per second |
+| `resume.persist` | — | Keep the resume point across reloads. `true` derives a storage key (requires `subscriptionKey` if `body` is a function); a string is used as the key. Writes at most once per second |
 | `resume.storage` | `sessionStorage` | Where `persist` writes; `null` disables it |
 | `resume.dedupe` | `false` | Suppress events whose id was already delivered. `true` uses a bounded FIFO window of 10,000 ids; pass `{ maxSize }` to tune it (or `{ maxSize: Infinity }`). Turn on for token/log streams; leave off for latest-value streams |
 | **`retry`** | | A function `(ctx) => ms \| false` replaces the knobs below |
@@ -361,6 +375,11 @@ Pick how you want to receive messages:
 
 `client.messages(options)` accepts `signal` (`AbortSignal`), `maxQueueSize` (default `Infinity`), `overflowPolicy` (default `"drop-oldest"`), and `closeOnReturn` (default `false`, so `break`ing out of the loop won't close the connection for other listeners).
 
+> **Backpressure caveats**
+> - `maxQueueSize` defaults to `Infinity`: `"drop-oldest"` / `"drop-newest"` never drop anything and `"pause"` never engages until you set a finite cap.
+> - `"pause"` stops reading the **whole client's** response stream, so every other listener and iterator on that client waits too. While paused the idle watchdog is suspended: if the consumer never drains or calls `return()`, the connection can stay open without heartbeat-timeout detection. Use a dedicated client when you need per-consumer backpressure, and make sure the loop exits or cancels via `signal`.
+> - `for await` defaults to `closeOnReturn: false`: `break` / early `return()` only stops that iterator, not the shared connection. Pass `closeOnReturn: true` when the iterator owns the client.
+
 If you set `maxQueueSize` and your code falls behind the server:
 
 | `messages({ overflowPolicy })` | What happens | Best for |
@@ -413,8 +432,10 @@ register `onGap` / `onResume` on the handle, not the client. Config: `grace` (ms
 an unused connection alive after the last `close()` so brief route changes don't reconnect,
 default 0; does not apply to key switches), `keyOf` (default `deriveShareKey`), `create`.
 
-`deriveShareKey(options)` builds a stable key from `url`, `method`, `body` (factories are
-called), `events` and `resume.dedupe`. Object keys are sorted; arrays are compared as sets.
+`deriveShareKey(options)` builds a stable key from `url`, `method`, `body`, `events`,
+`resume.dedupe` and `subscriptionKey`. Object keys are sorted; arrays are compared as sets.
+It never invokes a `body` factory — pass `subscriptionKey` (or override `keyOf`) when `body`
+is a function, otherwise it throws instead of merging unrelated subscriptions.
 
 ### Vue
 
@@ -426,7 +447,8 @@ called), `events` and `resume.dedupe`. Object keys are sorted; arrays are compar
 
 Neither keeps message history; combine with `createRingBuffer`. `stop()` keeps the
 composable reusable, `dispose()` ends it. Returning `null` from `subscription` stops
-consuming.
+consuming. (Vue uses `when` + `dispose()`; React uses `enabled` + effect cleanup. If a
+Vue subscription has a `body` function and is shared or persisted, add `subscriptionKey`.)
 
 ```ts
 const floor = ref("F1");
@@ -449,15 +471,48 @@ Import from `@songfreedom/sse-client/react` (`react >= 18` optional peer depende
 
 Inline option objects are keyed via `deriveShareKey`, so re-renders do not reconnect unless the subscription actually changes.
 
+React rules that differ from the Vue entry (both export `useSSE` / `useSharedSSE`):
+
+| | Vue (`/vue`) | React (`/react`) |
+| --- | --- | --- |
+| Gate | `when` (reactive value / getter) | `enabled` (boolean) |
+| Shared subscription | `subscription: () => options \| null` | `subscription: options \| null` |
+| Cleanup | `dispose()` (e.g. `onUnmounted`) | automatic on unmount |
+| Stop consuming | `subscription()` returns `null` | `subscription={null}` or `enabled: false` |
+| Changing subscription | reactive getter re-runs `configure()` | key fields in inline options trigger reconfigure |
+| Listeners | `on` / `onGap` / `onResume` on the returned view | call them in `useEffect` and return the cleanup |
+| Dev double-mount | — | `useSharedSSE` + `grace > 0` absorbs StrictMode |
+
+- The gate is `enabled` (not `when`), and cleanup is automatic on unmount (not `dispose()`).
+- Only key fields (`url`, `method`, `body`, `events`, `resume.dedupe`, `subscriptionKey`) reconfigure
+  the connection. Other options (`parse`, `request.headers`, `retry`, `stream`, `limits`) are read
+  when the client is created; remount or change the key to apply new values. `useSSE` forwards its
+  `hooks` from the latest render; in `useSharedSSE`, `hooks` inside `subscription` are read when
+  the shared client is created (or when its key changes).
+- Call `on`, `onGap` and `onResume` from `useEffect` and return the unsubscribe function. Calling
+  them during render adds a listener on every render and only cleans up on unmount.
+- `body` as a function needs `subscriptionKey`; key derivation never invokes `body()`. The
+  factory should read mutable state from a ref/store (it is created with the client), or put the
+  changing value into `subscriptionKey` so the client is rebuilt.
+- StrictMode development double-mount tears down and reopens `useSSE` (use `useSharedSSE` with
+  `grace` when that matters).
+
 ```tsx
+import { useEffect } from "react";
 import { useSharedSSE } from "@songfreedom/sse-client/react";
 
 function FloorPanel({ floorId }: { floorId: string }) {
-  const { status, lastEvent } = useSharedSSE({
+  const { status, lastEvent, on } = useSharedSSE({
     grace: 5_000,
     enabled: Boolean(floorId),
-    subscription: { url: "/api/push", request: { body: { floorId } }, parse: JSON.parse },
+    subscription: {
+      url: "/api/push",
+      subscriptionKey: `floor:${floorId}`,
+      request: { body: () => ({ floorId }) },
+      parse: JSON.parse,
+    },
   });
+  useEffect(() => on("ALARM", (alarm) => console.log(alarm)), [on]);
   return <div>{status}: {JSON.stringify(lastEvent?.data)}</div>;
 }
 ```
@@ -477,7 +532,7 @@ and relays messages to the others over `BroadcastChannel`. When the leader close
 next tab takes over from the last id it saw and reports a gap with `reason: "promote"`.
 If either API is unavailable, each tab connects on its own (`solo`). Payloads must be
 structured-cloneable (JSON is). `channel` overrides the default channel name (derived
-with `deriveShareKey`).
+with `deriveShareKey`; a body factory needs `subscriptionKey` or an explicit `channel`).
 
 ### Replaying a run from the start
 
@@ -531,6 +586,18 @@ interface SSEMessage<T = unknown> {
 
 `SSEGapInfo` is `{ reason, lastId, attempt }`; `SSEResumeInfo` is
 `{ lastId, firstId, skipped, continuous, attempt }` (explained below).
+
+### Migrating from 0.3
+
+0.4.0 makes key derivation stop executing user code:
+
+- `deriveShareKey` and `deriveResumeKey` no longer call `request.body` factories. If you use a
+  `body` function together with sharing, `resume.persist: true`, React/Vue hooks or `multi-tab`,
+  add `subscriptionKey` (or pass an explicit string key to `resume.persist` / `keyOf` / `channel`).
+  Previously a sync factory influenced the key (and was re-run on every React render), while an
+  async factory produced the same key as any other async factory, merging unrelated subscriptions.
+- No other option shape changed. `presets` are additive; existing `body` functions keep working
+  everywhere keys are not derived.
 
 ### Migrating from 0.2
 
@@ -634,6 +701,10 @@ pnpm typecheck
 pnpm lint
 pnpm build       # dist/
 ```
+
+CI runs these on Node 18/20/22 plus a Linux `browser` job that starts the demo server and
+Nginx, then runs `pnpm demo:smoke`, `pnpm demo:matrix` and `pnpm demo:consumers` in headless
+Chrome/Chromium. See [`demo/README.md`](https://github.com/hesetiema/sse-client/blob/main/demo/README.md).
 
 ## License
 

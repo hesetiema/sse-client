@@ -8,22 +8,16 @@
 // Prerequisites: pnpm build && node demo/server.mjs, plus Nginx on 8081/8082
 // (see demo/README.md). Dependencies: Node's built-in WebSocket (Node 22+), no Playwright.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { discoverBrowsers } from "./browser-discovery.mjs";
 
-const BROWSERS = [
-  {
-    id: "chrome",
-    label: "Chrome",
-    exe: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  },
-  {
-    id: "edge",
-    label: "Edge",
-    exe: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-  },
-];
+const BROWSERS = discoverBrowsers();
+if (!BROWSERS.length) {
+  console.error("[matrix] no Chromium-based browser found; set CHROME_PATH or install Chrome / Edge / Chromium");
+  process.exit(2);
+}
 
 const args = new Map(
   process.argv.slice(2).map((item) => {
@@ -560,13 +554,14 @@ async function runBrowser(browser) {
 
 mkdirSync(SHOT_DIR, { recursive: true });
 
+const selected = BROWSERS.filter((browser) => !ONLY || ONLY === browser.id);
+if (!selected.length) {
+  console.error(`[matrix] no browser matches --only=${ONLY}; found: ${BROWSERS.map((b) => b.id).join(", ")}`);
+  process.exit(2);
+}
+
 const summary = [];
-for (const browser of BROWSERS) {
-  if (ONLY && ONLY !== browser.id) continue;
-  if (!existsSync(browser.exe)) {
-    console.log(`\n=== ${browser.label} === skipped: not installed (${browser.exe})`);
-    continue;
-  }
+for (const browser of selected) {
   console.log(`\n=== ${browser.label} ===`);
   const outcome = await runBrowser(browser);
   console.log(`version: ${outcome.version}`);

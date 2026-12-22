@@ -172,26 +172,6 @@ export function resolveBodyOption(body: unknown): unknown {
   return typeof body === "function" ? (body as () => unknown)() : body;
 }
 
-/**
- * Resolve a body option synchronously for key derivation (`deriveResumeKey`, `deriveShareKey`).
- * If a factory returns a Promise, attach a no-op rejection handler and fall back to `undefined`
- * so async body factories never cause unhandled rejections during synchronous key calculation.
- */
-export function resolveBodyOptionSync(body: unknown): unknown {
-  if (typeof body === "function" && body.constructor?.name === "AsyncFunction") {
-    return undefined;
-  }
-  const value = resolveBodyOption(body);
-  if (value && (typeof value === "object" || typeof value === "function") && "then" in value) {
-    const thenable = value as PromiseLike<unknown>;
-    if (typeof thenable.then === "function") {
-      void Promise.resolve(thenable).catch(() => undefined);
-      return undefined;
-    }
-  }
-  return value;
-}
-
 /** Strings / Blob / FormData pass through, everything else becomes JSON. */
 function serializeBody(body: unknown): BodyInit {
   if (typeof body === "string" || body instanceof Blob || body instanceof FormData) {

@@ -166,9 +166,24 @@ describe("resume point", () => {
     expect(client.closed).toBe(true);
   });
 
-  it("deriveResumeKey sorts keys and resolves body factories consistently", () => {
+  it("deriveResumeKey sorts keys and never invokes body factories", () => {
     const a = deriveResumeKey({ url: "/s", body: { b: 2, a: 1 } });
-    const b = deriveResumeKey({ url: "/s", body: () => ({ a: 1, b: 2 }) });
+    const b = deriveResumeKey({ url: "/s", body: { a: 1, b: 2 } });
     expect(a).toBe(b);
+
+    let calls = 0;
+    const body = () => {
+      calls += 1;
+      return { a: 1 };
+    };
+    expect(() => deriveResumeKey({ url: "/s", body })).toThrow(/subscriptionKey/);
+    expect(calls).toBe(0);
+
+    const keyed = deriveResumeKey({ url: "/s", body, subscriptionKey: "token" });
+    const keyedAgain = deriveResumeKey({ url: "/s", body, subscriptionKey: "token" });
+    const other = deriveResumeKey({ url: "/s", body, subscriptionKey: "other" });
+    expect(calls).toBe(0);
+    expect(keyed).toBe(keyedAgain);
+    expect(other).not.toBe(keyed);
   });
 });

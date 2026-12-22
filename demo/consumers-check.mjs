@@ -15,18 +15,16 @@
 // - alarm-center: F5 resumes from the stored id, and a revoked token heals itself
 //               (runs last: it revokes every issued token)
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { discoverBrowsers } from "./browser-discovery.mjs";
 
-const BROWSERS = [
-  { id: "chrome", label: "Chrome", exe: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" },
-  {
-    id: "edge",
-    label: "Edge",
-    exe: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-  },
-];
+const BROWSERS = discoverBrowsers();
+if (!BROWSERS.length) {
+  console.error("[consumers] no Chromium-based browser found; set CHROME_PATH or install Chrome / Edge / Chromium");
+  process.exit(2);
+}
 
 const args = new Map(
   process.argv.slice(2).map((item) => {
@@ -439,13 +437,14 @@ async function runBrowser(browser, port) {
   return { version: info.Browser, results, problems };
 }
 
+const selected = BROWSERS.filter((browser) => !ONLY || ONLY === browser.id);
+if (!selected.length) {
+  console.error(`[consumers] no browser matches --only=${ONLY}; found: ${BROWSERS.map((b) => b.id).join(", ")}`);
+  process.exit(2);
+}
+
 let failed = 0;
-for (const [index, browser] of BROWSERS.entries()) {
-  if (ONLY && ONLY !== browser.id) continue;
-  if (!existsSync(browser.exe)) {
-    console.log(`\n=== ${browser.label} === skipped: not installed (${browser.exe})`);
-    continue;
-  }
+for (const [index, browser] of selected.entries()) {
   console.log(`\n=== ${browser.label} ===`);
   const port = 9336 + index;
   const outcome = await runBrowser(browser, port);

@@ -10,6 +10,7 @@ browser, a real Nginx and a real streaming server.
 | `server.mjs` | Dependency-free SSE server on `127.0.0.1:8787`: Bearer auth, `Last-Event-ID` resume, 16 scenarios |
 | `index.html` + `main.js` | Browser console: pick endpoint and scenario, tweak every client option, watch memory. EN / 中文 |
 | `smoke.mjs` | Headless check of direct, gateway and resume paths; exit code for CI |
+| `browser-discovery.mjs` | Finds Chrome / Edge / Chromium across Windows, macOS and Linux (`CHROME_PATH` / `EDGE_PATH` override) |
 | `browser-matrix.mjs` | Drives real Chrome / Edge through 20 scenarios (CDP, no Playwright) |
 | `consumers-check.mjs` | Drives the four [consumer examples](./consumers/README.md) in Chrome / Edge |
 | `memory-probe.mjs` | Floods the stream and measures heap before and after GC |
@@ -106,6 +107,10 @@ covers leader/follower failover, F5 resume, 401 self-healing, tenant switching a
 buffer under load.
 
 Last run: Chrome 155 / Edge 155 — matrix 40/40, consumer pages 20/20.
+
+CI runs `pnpm demo:matrix` and `pnpm demo:consumers` in the `browser` job
+(`ubuntu-latest`, headless Google Chrome + Nginx); set `CHROME_PATH` to point the
+scripts at a specific browser or Chromium build.
 
 Limits:
 

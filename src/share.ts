@@ -3,7 +3,6 @@ import { SSEClient, type SSEClientOptions } from "./client.js";
 import { resolveDedupeLimit } from "./cursor.js";
 import { hashKey, stringifyForKey } from "./hash.js";
 import { normalizeOptions } from "./options.js";
-import { resolveBodyOptionSync } from "./transport.js";
 import type {
   SSEEventMap,
   SSEGapInfo,
@@ -48,8 +47,12 @@ interface KeyOptions {
  * Only what reaches the server (url, method, body) and what changes what a
  * consumer receives (event allow-list) is compared. Decoders and other callbacks
  * cannot be compared, so pass an explicit key when two consumers need the same
- * subscription parsed differently. A `body` factory is invoked once per call, so
- * the key tracks whatever the factory currently reads.
+ * subscription parsed differently.
+ *
+ * A `body` factory is never invoked here: async factories cannot be read
+ * synchronously, and a signed or timestamped payload would produce a new key on
+ * every render. When `request.body` is a function, pass `subscriptionKey` (or a
+ * custom `keyOf` / `channel` at the layer that shares the connection).
  *
  * Grouped and flat spellings normalise to the same key, which is what lets the
  * two forms share a connection during the deprecation window.
@@ -57,23 +60,26 @@ interface KeyOptions {
 export function deriveShareKey(options: SSEClientOptions, keyOptions: KeyOptions = {}): string {
   const sortArrays = keyOptions.sortArrays ?? true;
   const resolved = normalizeOptions(options);
-  // A body factory is resolved here as well: `configure()` runs when the reactive
-  // source changes, so the key follows filters and instance ids.
-  const body = resolveBodyOptionSync(resolved.body);
-  return hashKey(
-    stringifyForKey(
-      {
-        url: resolved.url,
-        method: resolved.method ?? "POST",
-        body: body ?? null,
-        events: resolved.events ?? null,
-        // Also changes what a consumer receives: a deduping consumer must not end
-        // up behind a connection that never suppresses anything.
-        dedupe: resolveDedupeLimit(resolved.dedupe),
-      },
-      sortArrays,
-    ),
-  );
+  const hasBodyFactory = typeof resolved.body === "function";
+  if (hasBodyFactory && !resolved.subscriptionKey) {
+    throw new Error(
+      "[sse-client] cannot derive a share key from a body factory; pass subscriptionKey " +
+        "(or a custom keyOf / channel). Keys never invoke body() so async and signed payloads stay stable",
+    );
+  }
+  const payload: Record<string, unknown> = {
+    url: resolved.url,
+    method: resolved.method ?? "POST",
+    body: hasBodyFactory ? null : (resolved.body ?? null),
+    events: resolved.events ?? null,
+    // Also changes what a consumer receives: a deduping consumer must not end
+    // up behind a connection that never suppresses anything.
+    dedupe: resolveDedupeLimit(resolved.dedupe),
+  };
+  if (resolved.subscriptionKey !== undefined) {
+    payload.subscriptionKey = resolved.subscriptionKey;
+  }
+  return hashKey(stringifyForKey(payload, sortArrays));
 }
 
 // ---------------------------------------------------------------------------

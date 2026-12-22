@@ -18,9 +18,10 @@ function mergePreset(defaults: PresetDefaults, options: SSEClientOptions): SSECl
     ...defaults,
     ...options,
     request: defaults.request || options.request ? { ...defaults.request, ...options.request } : undefined,
-    resume: defaults.resume || options.resume ? { ...defaults.resume, ...options.resume } : undefined,
+    // Every preset defines resume and stream defaults, so no presence check is needed.
+    resume: { ...defaults.resume, ...options.resume },
     retry,
-    stream: defaults.stream || options.stream ? { ...defaults.stream, ...options.stream } : undefined,
+    stream: { ...defaults.stream, ...options.stream },
     limits: defaults.limits || options.limits ? { ...defaults.limits, ...options.limits } : undefined,
     hooks: defaults.hooks || options.hooks ? { ...defaults.hooks, ...options.hooks } : undefined,
   };

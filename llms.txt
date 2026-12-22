@@ -1,0 +1,203 @@
+# @songfreedom/sse-client
+
+> Zero-dependency SSE client for browsers and Node 18+ (fetch + ReadableStream):
+> auto-reconnect with Last-Event-ID resume, typed event routing, for-await streaming
+> with backpressure, shared connections, multi-tab leader election, Vue/React hooks,
+> and AI/LLM presets. `vue` and `react` are optional peer dependencies.
+
+Use this file as the compact API map. For full tables and recipes see `README.md`
+(English) or `README.zh-CN.md` (简体中文). For maintainer rules see `AGENTS.md`.
+
+## Entry points
+
+| Import | Exports |
+| --- | --- |
+| `@songfreedom/sse-client` | `SSEClient`, `SSEError`, `isRetryableStatus`, `toSSEError`, `createSSEParser`, `createFanout`, `createBatcher`, `createRingBuffer`, `createSSEMessageStream`, `jsonParse`, `presets`, `deriveShareKey`, `deriveResumeKey`, `RESUME_KEY_PREFIX`, `isValidEventId`, `createSharedSSEClient`, `createJoinClient`, `JOIN_START_OFFSET`, `deriveJoinUrl` + all public types |
+| `@songfreedom/sse-client/vue` | `useSSE`, `useSharedSSE` |
+| `@songfreedom/sse-client/react` | `useSSE`, `useSharedSSE` |
+| `@songfreedom/sse-client/multi-tab` | `createMultiTabSSE` |
+| `@songfreedom/sse-client/testing` | `createMockSSEFetch`, `serializeFrame`, `getSharedSSEClients`, `getSharedSSEClientCount`, `closeAllSharedSSEClients` |
+
+## Minimal examples
+
+```ts
+import { SSEClient } from "@songfreedom/sse-client";
+
+const client = new SSEClient({
+  url: "/api/push",
+  request: { body: { topics: ["alarm"] } },
+  parse: JSON.parse,
+  hooks: {
+    message: (m) => apply(m.event, m.data), // or client.on("ALARM", handler)
+  },
+});
+client.close(); // stop reconnecting and release everything
+```
+
+Pull-based with backpressure (slow consumers):
+
+```ts
+for await (const msg of client.messages({
+  maxQueueSize: 500,          // default Infinity -> no overflow policy ever engages
+  overflowPolicy: "pause",    // pauses the WHOLE client's network reads while full
+  signal,                     // AbortController signal to stop this consumer
+  closeOnReturn: false,       // break only stops this iterator, not the client
+})) {
+  await render(msg.data);
+}
+```
+
+Vue 3:
+
+```ts
+import { ref, onUnmounted } from "vue";
+import { useSharedSSE } from "@songfreedom/sse-client/vue";
+
+const floor = ref("F1");
+const { status, lastEvent, on, dispose } = useSharedSSE({
+  grace: 5_000,
+  subscription: () => ({
+    url: "/api/push",
+    subscriptionKey: `floor:${floor.value}`,
+    request: { body: { floor: floor.value } },
+    parse: JSON.parse,
+  }),
+});
+on("ALARM", apply); // survives subscription switches; cleaned up on dispose()
+onUnmounted(dispose); // REQUIRED: Vue cleanup is always explicit (no auto-dispose in setup)
+```
+
+React 18+:
+
+```tsx
+import { useEffect } from "react";
+import { useSharedSSE } from "@songfreedom/sse-client/react";
+
+function Panel({ floorId }: { floorId: string }) {
+  const { status, lastEvent, on } = useSharedSSE({
+    grace: 5_000,
+    enabled: Boolean(floorId),
+    subscription: {
+      url: "/api/push",
+      subscriptionKey: `floor:${floorId}`,
+      request: { body: () => ({ floorId }) },
+      parse: JSON.parse,
+    },
+  });
+  useEffect(() => on("ALARM", apply), [on]); // MUST be in useEffect, never during render
+  return <div>{status}</div>;
+}
+```
+
+Shared connection without a framework:
+
+```ts
+import { createSharedSSEClient } from "@songfreedom/sse-client";
+
+const handle = createSharedSSEClient({ grace: 5_000 });
+handle.configure({ url: "/api/push", request: { body: { floor: "F1" } } });
+handle.on("ALARM", apply);
+handle.configure({ url: "/api/push", request: { body: { floor: "F2" } } }); // switches; same key = no-op
+handle.release();
+```
+
+Multi-tab (one connection for all tabs):
+
+```ts
+import { createMultiTabSSE } from "@songfreedom/sse-client/multi-tab";
+
+const sse = createMultiTabSSE({
+  url: "/api/push",
+  subscriptionKey: "alarms", // or explicit channel; needed if body is a function
+  request: { body: { topics: ["alarm"] } },
+});
+sse.on("ALARM", apply); // fires in every tab
+sse.onRole((role) => console.log(role)); // pending | leader | follower | solo
+```
+
+Presets (shallow-merge grouped defaults with your overrides):
+
+```ts
+import { SSEClient, presets } from "@songfreedom/sse-client";
+
+const client = new SSEClient(presets.llm({ url: "/api/chat", request: { body: { prompt } } }));
+// telemetry: latest-value dashboards; reliable: alarms/audit; llm: token streams with [DONE]
+```
+
+Testing mock:
+
+```ts
+import { createMockSSEFetch } from "@songfreedom/sse-client/testing";
+
+const mock = createMockSSEFetch({ script: [{ id: "1", event: "ALARM", data: { ok: true } }], keepOpen: true });
+const client = new SSEClient({ url: "/api/push", request: { fetch: mock.fetch } });
+```
+
+## Options at a glance (`SSEClientOptions`)
+
+Top level: `url` (required), `parse`, `subscriptionKey`, `autoStart` (default true).
+Groups (all optional unless noted):
+
+- `request`: `method` (`"POST"` default; `"GET"` allowed), `body` (JSON; string/Blob/FormData pass through; function re-evaluated per attempt), `headers` (object or sync/async function), `credentials` (`"same-origin"`), `fetch`.
+- `resume`: `from`, `persist` (`true` or string key; default off), `storage` (default `sessionStorage`; `null` disables), `dedupe` (`false` default, `true` = FIFO 10,000, or `{ maxSize }`).
+- `retry`: either a policy function `(ctx) => ms | false` (replaces knobs) or `{ max, baseDelay, maxDelay, stableAfter }` (defaults: `Infinity`, 1000, 30000, 10000).
+- `stream`: `connectTimeout` (0 = off), `idleTimeout` (0 = off), `rotate` (`ms` or `{ interval, mode: "restart" | "overlap", timeout }`), `pauseWhenHidden`, `endSignal`, `events` (allow-list), `reconnectOnEnd` (true), `strictContentType` (true).
+- `limits`: `maxBufferSize` (1 MB), `overflowPolicy` (`"close"` default, or `"drop"` for oversized single SSE messages), `yieldEvery` (0).
+- `hooks`: `open`, `message`, `status`, `error`, `close`, `gap`, `resume`, `handlerError` — equivalent to `onOpen`, `onMessage`, `onStatus`, `onError`, `onClose`, `onGap`, `onResume`, `onHandlerError`.
+
+`SSEMessage`: `{ id?, event, data, raw, receivedAt }`. `SSEError.kind`:
+`http | network | timeout | heartbeat | protocol | aborted | retry-exhausted`
+(`error.status` on HTTP, `error.retryAfter` in ms when `Retry-After` is present).
+Default retries: `http` only for 408/425/429/5xx; `network`/`timeout`/`heartbeat` yes;
+`protocol`/`aborted`/`retry-exhausted` no.
+
+## Non-negotiable rules (common mistakes)
+
+1. **Body factory => pass `subscriptionKey`.** `deriveShareKey` / `deriveResumeKey` never
+   invoke `request.body()`. Using a body function with sharing, `resume.persist: true`,
+   React/Vue hooks, or multi-tab without `subscriptionKey` (or explicit string `persist` /
+   `keyOf` / `channel`) throws. `presets.reliable` turns on `resume.persist: true`.
+2. **Two different `overflowPolicy`s.** `limits.overflowPolicy` = oversized *single message*
+   (`"close" | "drop"`); `client.messages({ overflowPolicy })` = slow consumer *queue*
+   (`"drop-oldest" | "drop-newest" | "pause"`).
+3. **Queue backpressure is off unless `maxQueueSize` is finite.** Default is `Infinity`.
+   `"pause"` pauses the whole client's network reads (other listeners/iterators wait too)
+   and suspends the idle watchdog while waiting. Use a dedicated client for per-consumer pause.
+4. **React listeners go in `useEffect`.** Calling `on` / `onGap` / `onResume` during render
+   adds a listener per render and only cleans up on unmount. Only key fields reconfigure a
+   connection; other options are read once when the client is created. StrictMode double-mount
+   reopens plain `useSSE`; use `useSharedSSE` with `grace`.
+5. **Vue vs React gates differ:** Vue uses `when` (reactive) + manual `dispose()`;
+   React uses `enabled` + automatic cleanup.
+6. **Shared key covers** `url`, `method`, `body`, `events`, `resume.dedupe`,
+   `subscriptionKey`. `parse` is not part of it: the first consumer decides `parse` for
+   everyone on that connection.
+7. **`grace` only delays teardown when refcount hits zero**; changing the subscription key
+   switches immediately.
+8. **`fanout()` keeps latest value per event, not history.** `createRingBuffer` keeps last N
+   values, not last T seconds.
+9. **`multi-tab` needs Web Locks + BroadcastChannel**; without either it degrades each tab to
+   `solo` (own connection). Payloads relayed must be structured-cloneable.
+10. **`close()` stops reconnecting; `start()` reconnects; `restart()` keeps `lastEventId`.**
+    `client.messages()` default `closeOnReturn: false`; pass `true` if the iterator owns the client.
+11. **Plugins (`client.use(plugin)`) run once when attached; cleanup runs on `close()`**, not
+    on each `stop()` / `start()`.
+
+## Other utilities
+
+- `createSSEParser({ onEvent, onRetry, maxBufferSize })`: spec parser; `feed(text, yieldEvery)`, `reset()`, counters `dropped` / `overflowed` / `stalled`.
+- `createFanout(source, { onHandlerError, eager })`: `on`, `latest`, `latestAll`, `count`, `dispose`.
+- `createRingBuffer({ capacity })`: `push`, `at`, `last`, `toArray`, `into`, `clear`, `length`, `evicted`.
+- `createBatcher({ key, interval, maxPending, chunkSize, leading, onFlush })`: coalesce by key; `push`, `flush`, `clear`, `dispose`.
+- `createSSEMessageStream({ parse, maxBufferSize })`: `TransformStream<Uint8Array, SSEMessage>` for custom transports.
+- `createJoinClient` / `deriveJoinUrl`: replay a run via read-only GET, then hand the resume point to a live client.
+
+## Verification commands
+
+```bash
+pnpm typecheck   # tsc --noEmit
+pnpm lint        # eslint
+pnpm test        # vitest (Node + jsdom for React DOM tests)
+pnpm coverage    # vitest --coverage, thresholds enforced
+pnpm build       # tsc + scripts/build-package.mjs -> dist/
+```

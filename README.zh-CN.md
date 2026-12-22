@@ -30,9 +30,9 @@ client.on("ALARM", (alarm) => console.log(alarm.level));
 | 方案 | 问题 |
 | --- | --- |
 | 原生 `EventSource` | 不能自定义请求头（带不了 token）、只支持 GET、不能带请求体、重连不可控 |
-| [`@microsoft/fetch-event-source`](https://github.com/Azure/fetch-event-source) | 已归档。非 2xx 要手动拒绝，否则无限重连；重试间隔固定；不保存 `Last-Event-ID` |
+| [`@microsoft/fetch-event-source`](https://github.com/Azure/fetch-event-source) | 已停止更新（npm 最后一次发布是 2021 年的 2.0.1）。非 2xx 要手动拒绝，否则无限重连；重试间隔固定；不保存 `Last-Event-ID` |
 
-核心客户端 min+gzip 约 6 kB（主入口全部导出约 9 kB），只依赖 `fetch` 和 `ReadableStream`。
+核心客户端 min+gzip 约 8.3 kB（主入口全部导出约 10.6 kB），只依赖 `fetch` 和 `ReadableStream`。
 
 ## 目录
 
@@ -173,8 +173,15 @@ function AlarmBadge({ tenantId }: { tenantId: string }) {
 - **注意区分两个 `overflowPolicy`。** `limits.overflowPolicy`（`"close" | "drop"`）处理的是解析层
   **单条 SSE 帧超长**；`client.messages({ overflowPolicy })`（`"drop-oldest" | "drop-newest" | "pause"`）
   处理的是慢消费者 `for await` **队列溢出**。
-- **共享连接只有一个 `parse`。** 共享 key 由 `url`、`method`、`body`、`events` 和
-  `resume.dedupe` 决定；谁先创建客户端，就用谁的 `parse`。解码方式不同，就用不同的 key。
+- **共享连接只有一个 `parse`。** 共享 key 由 `url`、`method`、`body`、`events`、
+  `resume.dedupe` 和 `subscriptionKey` 决定；谁先创建客户端，就用谁的 `parse`。解码方式不同，就用不同的 key。
+- **`body` 工厂不会被 key 派生调用。** 共享连接、`resume.persist: true`、React/Vue hooks 和
+  `multi-tab` 都需要稳定的订阅标识，但不能为此执行用户代码（异步工厂无法同步读取，带签名的请求体每次调用都不同）。
+  `request.body` 是函数时，请传 `subscriptionKey`（如 `floor:${floorId}`），或改用字符串形式的
+  `resume.persist` / `keyOf` / `channel`。不传时会抛出明确错误，而不是悄悄把不同订阅并到同一条连接
+  （0.3.0 及更早会调用同步工厂，并把所有异步工厂折叠成同一个 key）。
+- **`presets.reliable` 会开启 `resume.persist: true`**，因此和 `body` 工厂一起用时同样需要
+  `subscriptionKey`（或字符串形式的 `resume.persist`）。
 - **`grace` 只在“没人监听了”的时候起作用。** 它指最后一个组件 `close()` 或卸载后再保留连接几秒（方便快速切回页面时直接复用）。如果订阅参数本身变了（比如切换筛选条件），还是会立刻重连——所以滑块这类高频输入要先防抖。
 - **`fanout()` 只保留每个事件的最新值**，不保留历史。
 - **ring buffer 存的是最近 N 条，不是最近 N 秒。**
@@ -280,6 +287,10 @@ for await (const msg of client.messages({
 | `presets.reliable(opts)` | 告警 / 审计 / 日志流（不能丢、不能重） | `jsonParse`、`persist: true`、`dedupe: true`、`overflowPolicy: "close"`、`strictContentType: true`、`connectTimeout: 10s`、`idleTimeout: 45s`、`reconnectOnEnd: true` |
 | `presets.llm(opts)` | AI / LLM 逐字流式输出 | `jsonParse`、`dedupe: true`、`endSignal: "[DONE]"`、`reconnectOnEnd: false`、`retry: { max: 3, baseDelay: 500, maxDelay: 5s }`、`connectTimeout: 15s`、`idleTimeout: 60s` |
 
+预设按分组浅合并：你传的字段覆盖该分组的默认值，没传的保持预设值。想显式关掉重试可传
+`retry: () => false`。`presets.reliable` 会开启 `resume.persist: true`，所以配合 `body` 工厂时需要
+`subscriptionKey`（见上文踩坑说明）。
+
 ## API 参考
 
 ### `new SSEClient(options)`
@@ -290,16 +301,17 @@ for await (const msg of client.messages({
 | --- | --- | --- |
 | `url` | — | 请求地址，含网关前缀和查询参数 |
 | `parse` | 原样返回 | 载荷解码函数。导出的 `jsonParse` 在不是 JSON 时退回原始文本 |
+| `subscriptionKey` | — | 显式的订阅标识，参与 `deriveShareKey` / `deriveResumeKey`。`request.body` 是函数时必填；请保持稳定，并把会影响订阅的条件包含进去 |
 | `autoStart` | `true` | 构造时立即连接 |
 | **`request`** | | |
 | `request.method` | `"POST"` | `"GET"` 或 `"POST"` |
-| `request.body` | — | 按 JSON 发送；字符串、`Blob`、`FormData` 原样发送。传同步或异步函数则每次（重）连前重新求值，请保持无副作用 |
+| `request.body` | — | 按 JSON 发送；字符串、`Blob`、`FormData` 原样发送。传同步或异步函数则每次（重）连前重新求值，请保持无副作用。key 派生不会调用它：配合共享、持久化或 hooks 时请传 `subscriptionKey` |
 | `request.headers` | — | 对象，或每次（重）连前调用的（可异步）函数 |
 | `request.credentials` | `"same-origin"` | 跨域且用 cookie 鉴权时设为 `"include"` |
 | `request.fetch` | 全局 `fetch` | 自定义传输 |
 | **`resume`** | | |
 | `resume.from` | — | 第一次请求使用的 `Last-Event-ID` |
-| `resume.persist` | — | 跨刷新保存续传位点。`true` 自动生成存储 key，字符串则直接作为 key。每秒最多写一次 |
+| `resume.persist` | — | 跨刷新保存续传位点。`true` 自动生成存储 key（`body` 是函数时需配合 `subscriptionKey`），字符串则直接作为 key。每秒最多写一次 |
 | `resume.storage` | `sessionStorage` | `persist` 的存储位置；`null` 表示禁用 |
 | `resume.dedupe` | `false` | 丢弃已投递过 id 的事件。`true` 默认使用 10,000 条的 FIFO 有界窗口；可传 `{ maxSize }` 调整上限（或 `{ maxSize: Infinity }`）。逐字输出或日志流建议开启；最新值流不必开 |
 | **`retry`** | | 传函数 `(ctx) => 毫秒 \| false` 时，下面几项不再生效 |
@@ -352,6 +364,11 @@ for await (const msg of client.messages({
 
 `client.messages(options)` 支持：`signal`（`AbortSignal`）、`maxQueueSize`（默认 `Infinity`）、`overflowPolicy`（默认 `"drop-oldest"`）和 `closeOnReturn`（默认 `false`，`break` 退出循环时不会影响同一连接上的其他监听者）。
 
+> **背压边界**
+> - `maxQueueSize` 默认是 `Infinity`：不设上限时，`"drop-oldest"` / `"drop-newest"` 永远不会丢弃，`"pause"` 也永远不会触发。
+> - `"pause"` 暂停的是**整个客户端**的响应流读取，同一 client 上的其他监听者和迭代器也会一起等待。暂停期间空闲心跳检测会被挂起：如果消费者一直不消费也不调用 `return()`，连接可以一直挂着且不会触发心跳超时。需要按消费者独立背压时，请用独立 client，并保证循环会通过 `signal` 或 `return()` 退出。
+> - `for await` 默认 `closeOnReturn: false`：`break` / 提前 `return()` 只停止当前迭代器，不会关闭共享连接。需要迭代器负责关闭时传 `closeOnReturn: true`。
+
 如果设置了 `maxQueueSize`，而你的代码消费速度跟不上服务端发送速度：
 
 | `messages({ overflowPolicy })` | 怎么处理 | 适用场景 |
@@ -403,8 +420,9 @@ onScopeDispose(() => sse.release());
 也要注册在句柄上，而不是 client 上。配置项：`grace`（最后一个使用方 `close()` 后保留连接的毫秒数，
 避免路由切换时刚断又马上重连，默认 0；切 key 时不生效）、`keyOf`（默认 `deriveShareKey`）、`create`。
 
-`deriveShareKey(options)` 根据 `url`、`method`、`body`（函数会先调用）、`events` 和
-`resume.dedupe` 生成稳定的 key。对象的键会排序，数组按集合比较。
+`deriveShareKey(options)` 根据 `url`、`method`、`body`、`events`、`resume.dedupe` 和
+`subscriptionKey` 生成稳定的 key。对象的键会排序，数组按集合比较。它**不会调用** `body`
+工厂——`body` 是函数时请传 `subscriptionKey`（或覆盖 `keyOf`），否则会直接抛错，避免把不相关的订阅并到同一条连接。
 
 ### Vue
 
@@ -415,7 +433,8 @@ onScopeDispose(() => sse.release());
 | 返回 | `status`、`lastEvent`、`error`（ref），`client`、`on`、`onGap`、`onResume`、`start`、`stop`、`restart`、`dispose` | 同左，另有 `key`（ref）和 `configure()`；`client` 可能为 `null` |
 
 两者都不保存消息历史，需要时配合 `createRingBuffer`。`stop()` 后仍可再次使用，`dispose()`
-则彻底结束。`subscription` 返回 `null` 即停止消费。
+则彻底结束。`subscription` 返回 `null` 即停止消费。（Vue 用 `when` + `dispose()`；React 用
+`enabled` + effect 清理。Vue 的 `subscription` 里如果 `body` 是函数且需要共享或持久化，也要加 `subscriptionKey`。）
 
 ```ts
 const floor = ref("F1");
@@ -438,15 +457,43 @@ onUnmounted(dispose);
 
 内部通过 `deriveShareKey` 计算订阅 key，组件重渲染时传入内联对象不会误触发重连。
 
+React 与 Vue 入口都导出 `useSSE` / `useSharedSSE`，但约定不同：
+
+| | Vue（`/vue`） | React（`/react`） |
+| --- | --- | --- |
+| 开关 | `when`（响应式值 / getter） | `enabled`（布尔值） |
+| 共享订阅 | `subscription: () => options \| null` | `subscription: options \| null` |
+| 清理 | `dispose()`（如 `onUnmounted`） | 卸载时自动清理 |
+| 停止消费 | `subscription()` 返回 `null` | `subscription={null}` 或 `enabled: false` |
+| 切换订阅 | 响应式 getter 重新执行 `configure()` | 内联选项里的 key 字段触发重新配置 |
+| 监听器 | 在返回对象上调用 `on` / `onGap` / `onResume` | 放进 `useEffect` 并返回清理函数 |
+| 开发模式二次挂载 | — | `useSharedSSE` + `grace > 0` 吸收 StrictMode |
+
+- 开关是 `enabled`（不是 `when`），卸载时自动清理（不需要 `dispose()`）。
+- 只有 key 相关字段（`url`、`method`、`body`、`events`、`resume.dedupe`、`subscriptionKey`）会触发重新配置。
+  其余选项（`parse`、`request.headers`、`retry`、`stream`、`limits`）在创建客户端时读取一次；要生效需重新挂载或改变 key。
+  `useSSE` 的 `hooks` 始终读取最新一次渲染的闭包；`useSharedSSE` 里 `subscription` 中的 `hooks` 在共享客户端创建（或 key 变化）时读取。
+- `on`、`onGap`、`onResume` 要放在 `useEffect` 里并返回取消订阅函数；在渲染期调用会每次渲染多挂一个监听，且只到卸载时才清理。
+- `body` 是函数时必须传 `subscriptionKey`；key 派生不会调用 `body()`。该函数应通过 ref/store 读取会变化的
+  状态（它随客户端创建而固定），或者把变化的值放进 `subscriptionKey` 让客户端重建。
+- StrictMode 开发模式二次挂载会让 `useSSE` 断开再重连；在意的话用 `useSharedSSE` 加 `grace`。
+
 ```tsx
+import { useEffect } from "react";
 import { useSharedSSE } from "@songfreedom/sse-client/react";
 
 function FloorPanel({ floorId }: { floorId: string }) {
-  const { status, lastEvent } = useSharedSSE({
+  const { status, lastEvent, on } = useSharedSSE({
     grace: 5_000,
     enabled: Boolean(floorId),
-    subscription: { url: "/api/push", request: { body: { floorId } }, parse: JSON.parse },
+    subscription: {
+      url: "/api/push",
+      subscriptionKey: `floor:${floorId}`,
+      request: { body: () => ({ floorId }) },
+      parse: JSON.parse,
+    },
   });
+  useEffect(() => on("ALARM", (alarm) => console.log(alarm)), [on]);
   return <div>{status}: {JSON.stringify(lastEvent?.data)}</div>;
 }
 ```
@@ -464,7 +511,8 @@ sse.onRole((role) => console.log(role));  // pending | leader | follower | solo
 各标签页竞争同一把 Web Lock（`navigator.locks`）：抢到的 leader 建连，并通过
 `BroadcastChannel` 把消息转发给其他标签页。leader 关闭后，下一个标签页从它最后看到的 id 接管，
 并报告 `reason: "promote"` 的 gap；环境缺少任一 API 时各自建连（`solo`）。载荷必须可被结构化克隆
-（JSON 没问题）。`channel` 可覆盖默认频道名（默认通过 `deriveShareKey` 生成）。
+（JSON 没问题）。`channel` 可覆盖默认频道名（默认通过 `deriveShareKey` 生成；`body` 是函数时请传
+`subscriptionKey` 或显式 `channel`）。
 
 ### 从头回放一次运行
 
@@ -517,6 +565,16 @@ interface SSEMessage<T = unknown> {
 
 `SSEGapInfo` 为 `{ reason, lastId, attempt }`；`SSEResumeInfo` 为
 `{ lastId, firstId, skipped, continuous, attempt }`（含义见下文）。
+
+### 从 0.3 迁移
+
+0.4.0 起，key 派生不再执行用户代码：
+
+- `deriveShareKey` 和 `deriveResumeKey` 不再调用 `request.body` 工厂。如果你使用 `body` 函数，并且同时用到共享连接、
+  `resume.persist: true`、React/Vue hooks 或 `multi-tab`，请加 `subscriptionKey`（或给 `resume.persist` /
+  `keyOf` / `channel` 传显式字符串）。此前同步工厂会影响 key（且 React 每次渲染都会重新执行），异步工厂则会产出
+  同一个 key，把不相关的订阅并到一条连接上。
+- 其他选项结构未变。`presets` 是新增能力；不涉及 key 派生的 `body` 函数用法保持原样。
 
 ### 从 0.2 迁移
 
@@ -612,6 +670,10 @@ pnpm typecheck
 pnpm lint
 pnpm build       # 输出到 dist/
 ```
+
+CI 会在 Node 18/20/22 上运行上述检查，并额外有一个 Linux `browser` job：启动演示服务与
+Nginx，在无头 Chrome/Chromium 中运行 `pnpm demo:smoke`、`pnpm demo:matrix` 与
+`pnpm demo:consumers`。详见 [`demo/README.zh-CN.md`](https://github.com/hesetiema/sse-client/blob/main/demo/README.zh-CN.md)。
 
 ## 许可证
 

@@ -37,6 +37,11 @@ export interface RequestOptions {
    * contract `headers` has. This is how a subscription follows reactive filters, signed payloads
    * or instance ids without rebuilding the client:
    * `body: () => [{ floorId: floor.value }]`.
+   *
+   * Key derivation (sharing, `resume.persist: true`, React/Vue subscription keys) never invokes
+   * this function, because a signed or timestamped payload would change the key on every render
+   * and an async factory cannot be read synchronously. When `body` is a function, pass
+   * `subscriptionKey` (or an explicit string `resume.persist` / `keyOf` / `channel`).
    */
   body?: unknown;
   /**
@@ -76,6 +81,9 @@ export interface ResumeOptions {
    * Keep `lastEventId` across page loads. `true` derives a key from the
    * subscription, a string is used as-is; without it the resume point lives in
    * memory only and an F5 loses it.
+   *
+   * `true` cannot read a `request.body` factory (keys never invoke factories);
+   * with a body function pass an explicit string key or set `subscriptionKey`.
    *
    * Writes are throttled to one per second and flushed on close and `pagehide`,
    * so a fast stream does not turn into one synchronous storage write per message.
@@ -258,6 +266,15 @@ export interface SSEClientOptions {
   request?: RequestOptions;
   /** Payload decoder, e.g. `(raw) => JSON.parse(raw)`. Defaults to the raw string. */
   parse?: (raw: string) => unknown;
+  /**
+   * Explicit subscription identity for key derivation, when `request.body` is a function
+   * (which key derivation does not execute). It participates in `deriveShareKey` and
+   * `deriveResumeKey`; with a static `body` the derived default is usually all you need.
+   *
+   * Keep it stable across renders and include everything that changes the subscription
+   * (e.g. `subscriptionKey: \`floor:${floorId}\``).
+   */
+  subscriptionKey?: string;
   /** Resume point and its persistence across reloads. */
   resume?: ResumeOptions;
   /** Custom policy, or the backoff knobs used when no policy is given. */
@@ -285,6 +302,7 @@ export interface ResolvedSSEClientOptions {
   credentials?: RequestCredentials;
   fetch?: FetchLike;
   parse?: (raw: string) => unknown;
+  subscriptionKey?: string;
   resumeFrom?: string;
   persistKey?: string | boolean;
   persistStorage?: ResumeStorage | null;
@@ -339,6 +357,7 @@ export function normalizeOptions(options: SSEClientOptions): ResolvedSSEClientOp
     credentials: request.credentials,
     fetch: request.fetch,
     parse: options.parse,
+    subscriptionKey: options.subscriptionKey,
     resumeFrom: resume.from,
     persistKey: resume.persist,
     persistStorage: resume.storage,

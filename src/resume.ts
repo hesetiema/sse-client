@@ -61,10 +61,29 @@ export function writeResumePoint(storage: ResumeStorage | null, key: string, id:
   }
 }
 
-/** Stable storage key for a subscription, used when `resume.persist` is `true`. */
-export function deriveResumeKey(options: { url: string; method?: string; body?: unknown }): string {
-  const rawBody =
-    typeof options.body === "function" ? (options.body as () => unknown)() : options.body;
+/**
+ * Stable storage key for a subscription, used when `resume.persist` is `true`.
+ *
+ * Keys never invoke a `body` factory: an async factory cannot be read synchronously
+ * and a signed or timestamped payload changes on every call. With a body function,
+ * supply `subscriptionKey` (or use the string form of `resume.persist`).
+ */
+export function deriveResumeKey(options: {
+  url: string;
+  method?: string;
+  body?: unknown;
+  subscriptionKey?: string;
+}): string {
+  const hasFactory = typeof options.body === "function";
+  if (hasFactory && !options.subscriptionKey) {
+    throw new Error(
+      "[sse-client] cannot derive a resume key from a body factory; pass resume.persist: \"<key>\" or subscriptionKey",
+    );
+  }
+  const rawBody = hasFactory ? undefined : options.body;
   const body = stringifyForKey(rawBody ?? null, true);
-  return `${RESUME_KEY_PREFIX}${hashKey(`${options.method ?? "POST"} ${options.url} ${body}`)}`;
+  const identity = options.subscriptionKey
+    ? ` ${JSON.stringify(options.subscriptionKey)}`
+    : "";
+  return `${RESUME_KEY_PREFIX}${hashKey(`${options.method ?? "POST"} ${options.url} ${body}${identity}`)}`;
 }

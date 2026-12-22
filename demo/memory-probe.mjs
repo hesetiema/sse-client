@@ -14,18 +14,16 @@
 // Prerequisites: pnpm build && node demo/server.mjs. Needs Node 22+ (built-in
 // WebSocket) and Chrome or Edge; no Playwright.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { discoverBrowsers } from "./browser-discovery.mjs";
 
-const BROWSERS = [
-  { id: "chrome", label: "Chrome", exe: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" },
-  {
-    id: "edge",
-    label: "Edge",
-    exe: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-  },
-];
+const BROWSERS = discoverBrowsers();
+if (!BROWSERS.length) {
+  console.error("[memory] no Chromium-based browser found; set CHROME_PATH or install Chrome / Edge / Chromium");
+  process.exit(2);
+}
 
 const args = new Map(
   process.argv.slice(2).map((item) => {
@@ -492,13 +490,13 @@ try {
 const output = [];
 let failed = false;
 
-for (const browser of BROWSERS) {
-  if (ONLY && ONLY !== browser.id) continue;
-  if (!existsSync(browser.exe)) {
-    console.log(`\n=== ${browser.label} === skipped: not installed (${browser.exe})`);
-    continue;
-  }
+const selected = BROWSERS.filter((browser) => !ONLY || ONLY === browser.id);
+if (!selected.length) {
+  console.error(`[memory] no browser matches --only=${ONLY}; found: ${BROWSERS.map((b) => b.id).join(", ")}`);
+  process.exit(2);
+}
 
+for (const browser of selected) {
   const port = browser.id === "chrome" ? 9444 : 9445;
   const perSecond = Math.round((1000 / INTERVAL) * BURST);
   const megabytesPerSecond = ((perSecond * SIZE) / MB).toFixed(2);

@@ -220,6 +220,73 @@ describe("React useSSE", () => {
     offResume();
     h.unmount();
   });
+
+  it("forwards hooks to the latest render closure", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init: RequestInit) =>
+        Promise.resolve(hangingResponse(init)),
+      ),
+    );
+
+    const closed: string[] = [];
+    const h = mountHook(
+      (props: { tag: string }) =>
+        useSSE({
+          url: "/api/push",
+          hooks: { close: () => closed.push(props.tag) },
+        }),
+      { tag: "first" },
+    );
+    await vi.waitFor(() => expect(h.current.status).toBe("open"));
+
+    h.rerender({ tag: "second" });
+    h.current.stop();
+    await vi.waitFor(() => expect(closed).toEqual(["second"]));
+    h.unmount();
+  });
+
+  it("requires subscriptionKey for a body factory without invoking it during key derivation", async () => {
+    const fetchMock = vi.fn((_url: string, init: RequestInit) =>
+      Promise.resolve(hangingResponse(init)),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    let bodyCalls = 0;
+    const h = mountHook(
+      (props: { nonce: string }) =>
+        useSSE({
+          url: "/api/push",
+          subscriptionKey: "alarm-stream",
+          request: {
+            body: () => {
+              bodyCalls += 1;
+              return { topics: ["alarm"], nonce: props.nonce };
+            },
+          },
+        }),
+      { nonce: "n1" },
+    );
+    await vi.waitFor(() => expect(h.current.status).toBe("open"));
+    expect(bodyCalls).toBe(1);
+
+    // Same subscription key: re-render keeps the connection and does not call body().
+    h.rerender({ nonce: "n2" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(bodyCalls).toBe(1);
+    h.unmount();
+
+    expect(() =>
+      mountHook(
+        () =>
+          useSSE<{ A: string }>({
+            url: "/api/push",
+            request: { body: async () => ({ topics: ["alarm"] }) },
+          }),
+        undefined,
+      ),
+    ).toThrow(/subscriptionKey/);
+  });
 });
 
 describe("React useSharedSSE", () => {

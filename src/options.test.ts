@@ -82,10 +82,11 @@ describe("request options", () => {
       url: "/s",
       request: { body: bodyFactory },
       resume: { persist: true },
+      subscriptionKey: "token-stream",
     });
     await vi.waitFor(() => expect(bodies.length).toBe(1));
     expect(bodies[0]).toEqual({ token: "t1" });
-    // AsyncFunction is not redundantly invoked during synchronous persist key derivation.
+    // Key derivation never invokes the body factory, async or not.
     expect(calls).toBe(1);
 
     token = "t2";
@@ -94,6 +95,17 @@ describe("request options", () => {
     expect(bodies[1]).toEqual({ token: "t2" });
     expect(calls).toBe(2);
     client.close();
+  });
+
+  it("requires an explicit key when persist: true meets a body factory", () => {
+    expect(
+      () =>
+        new SSEClient({
+          url: "/s",
+          request: { body: async () => ({ token: "t" }) },
+          resume: { persist: true },
+        }),
+    ).toThrow(/resume\.persist.*subscriptionKey/);
   });
 
   it("aborts and retries when connectTimeout expires before headers arrive", async () => {
@@ -304,13 +316,8 @@ describe("plugins", () => {
 });
 
 describe("share keys", () => {
-  it("resolves body factories and ignores what does not reach the server", () => {
+  it("ignores what does not reach the server and treats dedupe aliases as equal", () => {
     const base = deriveShareKey({ url: "/s", request: { body: { a: 1 } } });
-    const viaFactory = deriveShareKey({ url: "/s", request: { body: () => ({ a: 1 }) } });
-    expect(viaFactory).toBe(base);
-
-    const changedFilter = deriveShareKey({ url: "/s", request: { body: () => ({ a: 2 }) } });
-    expect(changedFilter).not.toBe(base);
 
     // Nothing on the wire changes, so the decoder must not split the connection.
     const withParse = deriveShareKey({ url: "/s", request: { body: { a: 1 } }, parse: JSON.parse });
@@ -322,12 +329,43 @@ describe("share keys", () => {
     const dedupeSmall = deriveShareKey({ url: "/s", resume: { dedupe: { maxSize: 100 } } });
     expect(dedupeDefaultObj).toBe(dedupeBool);
     expect(dedupeSmall).not.toBe(dedupeBool);
+  });
 
-    // Async body factories returning a rejected promise must not leak unhandled rejections.
-    const asyncKey = deriveShareKey({
+  it("never invokes body factories and requires subscriptionKey instead", () => {
+    let calls = 0;
+    const body = () => {
+      calls += 1;
+      return { a: 1 };
+    };
+
+    expect(() => deriveShareKey({ url: "/s", request: { body } })).toThrow(/subscriptionKey/);
+    expect(calls).toBe(0);
+
+    const first = deriveShareKey({
       url: "/s",
-      request: { body: () => Promise.reject(new Error("ignored in sync key")) },
+      request: { body },
+      subscriptionKey: "floor:F1",
     });
-    expect(typeof asyncKey).toBe("string");
+    const second = deriveShareKey({
+      url: "/s",
+      request: { body: async () => ({ signed: "nonce-1" }) },
+      subscriptionKey: "floor:F1",
+    });
+    const other = deriveShareKey({
+      url: "/s",
+      request: { body },
+      subscriptionKey: "floor:F2",
+    });
+    expect(calls).toBe(0);
+    expect(first).toBe(second);
+    expect(other).not.toBe(first);
+
+    const base = deriveShareKey({ url: "/s", request: { body: { a: 1 } } });
+    const keyed = deriveShareKey({
+      url: "/s",
+      request: { body: { a: 1 } },
+      subscriptionKey: "extra",
+    });
+    expect(keyed).not.toBe(base);
   });
 });

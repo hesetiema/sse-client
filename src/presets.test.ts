@@ -47,6 +47,56 @@ describe("presets", () => {
     expect(opts.hooks?.gap).toBeTypeOf("function");
   });
 
+  it("omits groups with no defaults and forwards caller groups untouched", () => {
+    const plain = presets.telemetry({ url: "/api/iot" });
+    expect(plain.request).toBeUndefined();
+    expect(plain.hooks).toBeUndefined();
+    expect(plain.retry).toBeUndefined();
+
+    const message = () => undefined;
+    const withGroups = presets.telemetry({
+      url: "/api/iot",
+      request: { body: { floor: "F1" }, headers: { "x-tenant": "t1" } },
+      hooks: { message },
+    });
+    expect(withGroups.request).toEqual({ body: { floor: "F1" }, headers: { "x-tenant": "t1" } });
+    expect(withGroups.hooks?.message).toBe(message);
+  });
+
+  it("merges caller retry knobs and replaces defaults with a retry policy function", () => {
+    // Telemetry has no default retry object: the caller's knobs pass through alone.
+    const knobsOnly = presets.telemetry({ url: "/api/iot", retry: { max: 2, maxDelay: 1_000 } });
+    expect(knobsOnly.retry).toEqual({ max: 2, maxDelay: 1_000 });
+
+    const policy = () => 250;
+    const custom = presets.telemetry({ url: "/api/iot", retry: policy });
+    expect(custom.retry).toBe(policy);
+
+    // LLM has default knobs: caller knobs merge, a policy replaces them completely.
+    const merged = presets.llm({ url: "/api/chat", retry: { max: 5, stableAfter: 30_000 } });
+    expect(merged.retry).toEqual({
+      max: 5,
+      baseDelay: 500,
+      maxDelay: 5_000,
+      stableAfter: 30_000,
+    });
+  });
+
+  it("shallowly overrides resume and stream groups without dropping sibling defaults", () => {
+    const overridden = presets.llm({
+      url: "/api/chat",
+      resume: { dedupe: false },
+      stream: { endSignal: "[END]", reconnectOnEnd: true },
+    });
+    expect(overridden.resume).toEqual({ dedupe: false });
+    expect(overridden.stream).toEqual({
+      endSignal: "[END]",
+      reconnectOnEnd: true,
+      connectTimeout: 15_000,
+      idleTimeout: 60_000,
+    });
+  });
+
   it("builds llm defaults and preserves custom retry policy functions", () => {
     const base = presets.llm({ url: "/api/chat", request: { body: { prompt: "hi" } } });
     expect(base.parse).toBe(jsonParse);

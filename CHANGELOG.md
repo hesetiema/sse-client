@@ -6,6 +6,58 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-22
+
+### Added
+
+- React entry (`@songfreedom/sse-client/react`): `useSSE` (with an `enabled` gate) and
+  `useSharedSSE` (`subscription`, `enabled`, `grace`, `keyOf`, `create`). Both clean up on
+  unmount; `useSSE` forwards `hooks` to the latest render.
+- `client.messages(options)` and `client[Symbol.asyncIterator]()` for `for await` consumption:
+  `signal`, `maxQueueSize`, `overflowPolicy` (`"drop-oldest" | "drop-newest" | "pause"`) and
+  `closeOnReturn`. `"pause"` suspends reading the response stream so backpressure reaches the
+  transport.
+- `presets` (`telemetry`, `reliable`, `llm`) that merge grouped defaults with caller options.
+- `stream.connectTimeout`: abort and retry with `SSEError.kind === "timeout"` when response
+  headers do not arrive in time.
+- `resume.dedupe` accepts `{ maxSize }` for a bounded FIFO window (`DedupeOptions`; default
+  10,000 ids).
+- `SSEClientOptions.subscriptionKey`: explicit subscription identity for key derivation when
+  `request.body` is a function.
+- Async `request.body` factories are awaited on every (re)connect.
+
+### Changed
+
+- **Key derivation no longer invokes `request.body` factories.** `deriveShareKey` and
+  `deriveResumeKey` treat a function body as opaque: with a body factory, pass
+  `subscriptionKey` (or an explicit string `resume.persist` / `keyOf` / `channel`), otherwise
+  they throw with a clear message. This prevents async factories from collapsing unrelated
+  subscriptions onto one share/resume key, and prevents signed or timestamped factories from
+  producing a new key on every render.
+- React `useSSE` reads `open`, `close`, `gap`, `resume` and `handlerError` from the latest
+  render instead of the mount-time closures.
+- Coverage gates raised to 89% statements/lines, 90% branches and 93% functions; documentation
+  covers the backpressure caveats, React/Vue differences and the 0.3 → 0.4 key-derivation
+  migration.
+- Documentation corrected: measured bundle sizes (~8.3 kB core, ~10.6 kB main entry) and the
+  maintenance status of `@microsoft/fetch-event-source`.
+- Extracted backpressure coordination into `BackpressureController` (`src/backpressure.ts`);
+  `client.messages()` no longer uses a typed internal field cast.
+- Added real `react-dom` + jsdom integration tests (inline re-renders, key switch, `enabled`
+  gate, StrictMode double-mount with shared `grace`, cleanup), preset merge branch tests, and
+  raised coverage floors to 90% statements/lines, 92% branches and 93% functions.
+- Added `llms.txt` (compact API map for coding agents) and `AGENTS.md` (maintainer invariants,
+  checks and publishing checklist); added Vue vs React comparison tables to both READMEs.
+- Browser demo scripts now discover Chrome / Edge / Chromium across Windows, macOS and Linux
+  (`CHROME_PATH` / `EDGE_PATH` overrides); CI runs the headless demo smoke, 20-scenario browser
+  matrix and consumer examples in a dedicated Linux browser job with Nginx.
+
+### Fixed
+
+- `deriveShareKey` / `deriveResumeKey` no longer produce the same key for any two async body
+  factories, and no longer execute side-effectful factories during render or constructor key
+  calculation.
+
 ## [0.3.0] — 2026-12-21
 
 Breaking API cleanup and internal modularisation.
