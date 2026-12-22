@@ -16,11 +16,10 @@ async function probe(url, { timeout = 2500, headers = {} } = {}) {
   const errors = [];
   const client = new SSEClient({
     url,
-    body: { topics: ["alarm"] },
-    headers,
+    request: { body: { topics: ["alarm"] }, headers },
     parse: (raw) => JSON.parse(raw),
-    maxRetry: 1,
-    onError: (error) => errors.push(error.kind),
+    retry: { max: 1 },
+    hooks: { error: (error) => errors.push(error.kind) },
   });
   client.on("*", (_data, message) =>
     messages.push(message.id ? `${message.event}:${message.id}` : message.event),
