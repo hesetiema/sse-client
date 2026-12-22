@@ -22,7 +22,7 @@ import { discoverBrowsers } from "./browser-discovery.mjs";
 
 const BROWSERS = discoverBrowsers();
 if (!BROWSERS.length) {
-  console.error("[consumers] no Chromium-based browser found; set CHROME_PATH or install Chrome / Edge / Chromium");
+  console.error("[consumers] no matching Chromium-based browser found; set CHROME_PATH, install Chrome / Edge / Chromium, or adjust DEMO_BROWSERS");
   process.exit(2);
 }
 
@@ -114,6 +114,7 @@ class Cdp {
 
 async function launchBrowser(browser, port) {
   const profile = mkdtempSync(join(tmpdir(), `sse-consumers-${browser.id}-`));
+  let stderr = "";
   const child = spawn(
     browser.exe,
     [
@@ -126,8 +127,12 @@ async function launchBrowser(browser, port) {
       "--window-size=1280,900",
       "about:blank",
     ],
-    { stdio: "ignore" },
+    { stdio: ["ignore", "ignore", "pipe"] },
   );
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderr = `${stderr}${chunk}`.slice(-2000);
+  });
   for (let i = 0; i < 60; i += 1) {
     try {
       const info = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
@@ -137,7 +142,8 @@ async function launchBrowser(browser, port) {
     }
   }
   child.kill();
-  throw new Error(`${browser.label} did not expose CDP on ${port}`);
+  const tail = stderr.trim().split(/\r?\n/).slice(-3).join(" | ");
+  throw new Error(`${browser.label} did not expose CDP on ${port}${tail ? `: ${tail}` : ""}`);
 }
 
 /* ------------------------------ page helpers ------------------------------ */

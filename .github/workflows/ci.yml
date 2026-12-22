@@ -50,6 +50,11 @@ jobs:
   # exercises visibility, network emulation and an actual streaming gateway.
   browser:
     runs-on: ubuntu-latest
+    env:
+      # The runner image also ships Microsoft Edge, which does not start headless
+      # here; this job validates the Chromium build. Run Edge locally with
+      # DEMO_BROWSERS=edge.
+      DEMO_BROWSERS: chrome
     steps:
       - uses: actions/checkout@v4
 

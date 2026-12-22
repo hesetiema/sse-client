@@ -21,7 +21,7 @@ import { discoverBrowsers } from "./browser-discovery.mjs";
 
 const BROWSERS = discoverBrowsers();
 if (!BROWSERS.length) {
-  console.error("[memory] no Chromium-based browser found; set CHROME_PATH or install Chrome / Edge / Chromium");
+  console.error("[memory] no matching Chromium-based browser found; set CHROME_PATH, install Chrome / Edge / Chromium, or adjust DEMO_BROWSERS");
   process.exit(2);
 }
 
@@ -105,6 +105,7 @@ const getJson = async (url) => (await fetch(url)).json();
 
 async function launchBrowser(browser, port) {
   const profile = mkdtempSync(join(tmpdir(), `sse-mem-${browser.id}-`));
+  let stderr = "";
   const child = spawn(
     browser.exe,
     [
@@ -120,8 +121,12 @@ async function launchBrowser(browser, port) {
       "--window-size=1280,900",
       "about:blank",
     ],
-    { stdio: "ignore" },
+    { stdio: ["ignore", "ignore", "pipe"] },
   );
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderr = `${stderr}${chunk}`.slice(-2000);
+  });
 
   const deadline = Date.now() + 20000;
   for (;;) {
@@ -129,7 +134,11 @@ async function launchBrowser(browser, port) {
       const info = await getJson(`http://127.0.0.1:${port}/json/version`);
       return { child, info, profile };
     } catch {
-      if (Date.now() > deadline) throw new Error(`${browser.label} did not start in time`);
+      if (Date.now() > deadline) {
+        child.kill();
+        const tail = stderr.trim().split(/\r?\n/).slice(-3).join(" | ");
+        throw new Error(`${browser.label} did not start in time${tail ? `: ${tail}` : ""}`);
+      }
       await sleep(300);
     }
   }

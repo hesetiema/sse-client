@@ -36,6 +36,8 @@ function firstExisting(candidates) {
 /**
  * Return every installed Chromium-based browser, Chrome first then Edge.
  * Each entry is `{ id: "chrome" | "edge", label, exe }`.
+ * Set `DEMO_BROWSERS` (comma-separated ids, e.g. `chrome` or `chrome,edge`) to
+ * restrict the list without changing the installed browsers.
  */
 export function discoverBrowsers(env = process.env) {
   const platform = process.platform;
@@ -102,5 +104,9 @@ export function discoverBrowsers(env = process.env) {
   if (edge && edge !== chrome) {
     browsers.push({ id: "edge", label: "Edge", exe: edge });
   }
-  return browsers;
+  const wanted = (env.DEMO_BROWSERS ?? "")
+    .split(",")
+    .map((id) => id.trim().toLowerCase())
+    .filter(Boolean);
+  return wanted.length ? browsers.filter((browser) => wanted.includes(browser.id)) : browsers;
 }

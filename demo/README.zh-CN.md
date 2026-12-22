@@ -9,7 +9,7 @@
 | `server.mjs` | 零依赖 SSE 服务端，监听 `127.0.0.1:8787`：Bearer 鉴权、`Last-Event-ID` 续传、16 种场景 |
 | `index.html` + `main.js` | 浏览器控制台：切换入口和场景、调整全部客户端选项、观察内存；支持中英文 |
 | `smoke.mjs` | 无头冒烟测试，覆盖直连、网关和续传；返回退出码，可接 CI |
-| `browser-discovery.mjs` | 跨 Windows / macOS / Linux 查找 Chrome / Edge / Chromium（可用 `CHROME_PATH` / `EDGE_PATH` 覆盖） |
+| `browser-discovery.mjs` | 跨 Windows / macOS / Linux 查找 Chrome / Edge / Chromium（可用 `CHROME_PATH` / `EDGE_PATH` 覆盖，`DEMO_BROWSERS` 过滤） |
 | `browser-matrix.mjs` | 驱动真实 Chrome / Edge 跑 20 个场景（CDP，不依赖 Playwright） |
 | `consumers-check.mjs` | 在 Chrome / Edge 中驱动四个[消费侧示例](./consumers/README.zh-CN.md) |
 | `memory-probe.mjs` | 向页面灌数据，对比 GC 前后的堆内存 |
@@ -104,8 +104,9 @@ node demo/browser-matrix.mjs --shots=D:\shots   # 截图目录（默认 %TEMP%\s
 
 最近一次结果：Chrome 155 / Edge 155——矩阵 40/40，消费侧页面 20/20。
 
-CI 的 `browser` job（`ubuntu-latest`，无头 Google Chrome + Nginx）会运行 `pnpm demo:matrix` 与
-`pnpm demo:consumers`；可用 `CHROME_PATH` 指定 Chrome 或 Chromium 可执行文件。
+CI 的 `browser` job（`ubuntu-latest`，无头 Google Chrome + Nginx，`DEMO_BROWSERS=chrome`）会运行
+`pnpm demo:matrix` 与 `pnpm demo:consumers`；可用 `CHROME_PATH` 指定 Chrome 或 Chromium 可执行文件，
+或用 `DEMO_BROWSERS`（逗号分隔 `chrome` / `edge`）选择要运行的已安装浏览器。
 
 局限：
 
