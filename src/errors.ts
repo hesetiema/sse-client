@@ -2,6 +2,7 @@
  * Error classification, useful for logging/telemetry and for branching inside a `retry` policy:
  * - `http`: the server responded with a non-2xx status
  * - `network`: transport-level failure (DNS, connection reset, …)
+ * - `timeout`: connection establishment exceeded `stream.connectTimeout`
  * - `heartbeat`: no bytes received for `idleTimeout`, the connection looks zombie
  * - `protocol`: the response violates the SSE contract (wrong content-type, buffer overflow)
  * - `aborted`: the attempt was interrupted (hidden page, offline, manual close)
@@ -10,6 +11,7 @@
 export type SSEErrorKind =
   | "http"
   | "network"
+  | "timeout"
   | "heartbeat"
   | "protocol"
   | "aborted"

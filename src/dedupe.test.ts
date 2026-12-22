@@ -109,4 +109,60 @@ describe("resume.dedupe", () => {
     // seed came from a previous page load.
     expect(client.duplicates).toBe(0);
   });
+
+  it("evicts oldest ids when bounded by maxSize", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        Promise.resolve(
+          sseResponse(
+            "id: 1\ndata: a\n\n" +
+              "id: 2\ndata: b\n\n" +
+              "id: 3\ndata: c\n\n" +
+              "id: 3\ndata: c-dup\n\n" +
+              "id: 1\ndata: a-again\n\n",
+          ),
+        ),
+      ),
+    );
+
+    const received: string[] = [];
+    const client = new SSEClient({
+      url: "/s",
+      resume: { dedupe: { maxSize: 2 } },
+      stream: { reconnectOnEnd: false },
+      autoStart: false,
+    });
+    client.onMessage((message) => received.push(`${message.id}:${message.data}`));
+    client.start();
+
+    await client.done;
+
+    // Window held [2, 3] after id 3 arrived: id 3 replay is dropped, id 1 was evicted so it passes.
+    expect(received).toEqual(["1:a", "2:b", "3:c", "1:a-again"]);
+    expect(client.duplicates).toBe(1);
+  });
+
+  it("supports maxSize: Infinity and default cap object", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(sseResponse("id: 1\ndata: a\n\nid: 1\ndata: a\n\n"))),
+    );
+
+    const client = new SSEClient({
+      url: "/s",
+      resume: { dedupe: { maxSize: Infinity } },
+      stream: { reconnectOnEnd: false },
+    });
+    await client.done;
+    expect(client.duplicates).toBe(1);
+
+    const defaultObj = new SSEClient({
+      url: "/s",
+      resume: { dedupe: {} },
+      stream: { reconnectOnEnd: false },
+    });
+    await defaultObj.done;
+    expect(defaultObj.duplicates).toBe(1);
+  });
 });

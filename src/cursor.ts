@@ -1,8 +1,27 @@
 import { isValidEventId } from "./id.js";
+import type { DedupeOptions } from "./options.js";
 import { readResumePoint, writeResumePoint, type ResumeStorage } from "./resume.js";
 
 /** At most one resume-point write per second, no matter how fast the stream is. */
 const PERSIST_THROTTLE = 1000;
+
+/** Default cap on retained event ids when `resume.dedupe` is enabled. */
+export const DEFAULT_DEDUPE_MAX_SIZE = 10_000;
+
+/** Resolve `resume.dedupe` into a numeric cap (`0` means disabled). */
+export function resolveDedupeLimit(dedupe: boolean | DedupeOptions | undefined): number {
+  if (!dedupe) {
+    return 0;
+  }
+  if (dedupe === true) {
+    return DEFAULT_DEDUPE_MAX_SIZE;
+  }
+  const maxSize = dedupe.maxSize ?? DEFAULT_DEDUPE_MAX_SIZE;
+  if (maxSize === Infinity) {
+    return Infinity;
+  }
+  return Math.max(1, Math.floor(maxSize));
+}
 
 export interface CursorSettings {
   /** Explicit resume point for the first request; wins over what storage holds. */
@@ -10,7 +29,7 @@ export interface CursorSettings {
   /** Storage key, `null` when persistence is off. */
   key: string | null;
   storage: ResumeStorage | null;
-  dedupe: boolean;
+  dedupe: boolean | DedupeOptions;
 }
 
 export interface CursorHooks {
@@ -31,8 +50,9 @@ export class ResumeCursor {
   private invalidCount = 0;
   private invalidReported = false;
   private duplicateCount = 0;
-  /** Every id already dispatched; only filled when `dedupe` is on. */
+  /** Bounded FIFO window of already-dispatched ids; only filled when `dedupe` is on. */
   private readonly seen = new Set<string>();
+  private readonly maxSeen: number;
   private checkPending = false;
   private checkFrom = "";
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -42,6 +62,7 @@ export class ResumeCursor {
     private readonly settings: CursorSettings,
     private readonly hooks: CursorHooks,
   ) {
+    this.maxSeen = resolveDedupeLimit(settings.dedupe);
     const seeded = settings.from ?? readResumePoint(settings.storage, settings.key ?? "");
     // A point that cannot be echoed back would break every reconnect, so it is
     // dropped instead of sent; the counter is the only trace.
@@ -120,12 +141,18 @@ export class ResumeCursor {
       this.hooks.resumed(from, eventId);
     }
     if (eventId) {
-      if (this.settings.dedupe) {
+      if (this.maxSeen > 0) {
         if (this.seen.has(eventId)) {
           this.duplicateCount += 1;
           return null;
         }
         this.seen.add(eventId);
+        if (this.seen.size > this.maxSeen) {
+          const oldest = this.seen.values().next();
+          if (!oldest.done) {
+            this.seen.delete(oldest.value);
+          }
+        }
       }
       if (eventId !== this.id) {
         this.id = eventId;

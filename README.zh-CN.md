@@ -6,8 +6,9 @@
 [![license](https://img.shields.io/npm/l/%40songfreedom%2Fsse-client)](https://github.com/hesetiema/sse-client/blob/main/LICENSE)
 [![minzip size](https://img.shields.io/bundlephobia/minzip/%40songfreedom%2Fsse-client)](https://bundlephobia.com/package/@songfreedom/sse-client)
 
-一个小巧、零依赖的浏览器端 Server-Sent Events 客户端：基于 `fetch` 传输，带类型的事件分发，
-断线自动重连并用 `Last-Event-ID` 续传，空闲看门狗，以及跨组件、跨标签页共享连接。
+一个小巧、零依赖的浏览器及 Node 18+ Server-Sent Events (SSE) 客户端：基于 `fetch`（可发 POST 请求体、可带鉴权请求头），
+支持 `for await` 按需读取（消费不过来时可自动暂停读取）、断线自动重连并用 `Last-Event-ID` 续传、太久没数据自动判定假死并重连，
+以及在多个组件或多个标签页之间共享同一条连接——实时监控看板和 AI 逐字对话都适用。
 
 ```ts
 import { SSEClient } from "@songfreedom/sse-client";
@@ -40,6 +41,7 @@ client.on("ALARM", (alarm) => console.log(alarm.level));
 - [该用哪个 API？](#该用哪个-api)
 - [常用写法](#常用写法)
 - [API 参考](#api-参考)
+  - [流消费方式：推送、拉取与慢消费处理](#流消费方式推送拉取与慢消费处理)
 - [不丢事件：gap 与 resume](#不丢事件gap-与-resume)
 - [服务端需要做什么](#服务端需要做什么)
 - [示例与演示](#示例与演示)
@@ -51,14 +53,17 @@ client.on("ALARM", (alarm) => console.log(alarm.level));
 pnpm add @songfreedom/sse-client
 # 使用 Vue 入口时：vue 是可选的 peer 依赖
 pnpm add @songfreedom/sse-client vue
+# 使用 React 入口时：react 是可选的 peer 依赖
+pnpm add @songfreedom/sse-client react
 ```
 
 支持所有现代浏览器，以及 Node 18+（SSR、测试）。
 
 | 导入路径 | 内容 |
 | --- | --- |
-| `@songfreedom/sse-client` | `SSEClient`、共享连接工具、batcher、ring buffer、解析器 |
+| `@songfreedom/sse-client` | `SSEClient`、`presets`、共享连接工具、batcher、ring buffer、解析器 |
 | `@songfreedom/sse-client/vue` | `useSSE`、`useSharedSSE` |
+| `@songfreedom/sse-client/react` | `useSSE`、`useSharedSSE` |
 | `@songfreedom/sse-client/multi-tab` | `createMultiTabSSE`（单独入口，不用就不会打进包里） |
 | `@songfreedom/sse-client/testing` | `createMockSSEFetch` 及仅供测试的注册表工具 |
 
@@ -126,6 +131,28 @@ onUnmounted(dispose); // 必须，原因见下
 
 - **多组件共享连接**请用 `useSharedSSE`（见 [Vue](#vue)）。
 
+### React
+
+```tsx
+import { useSharedSSE } from "@songfreedom/sse-client/react";
+
+function AlarmBadge({ tenantId }: { tenantId: string }) {
+  const { status, lastEvent } = useSharedSSE({
+    grace: 5_000, // 组件卸载后先保留连接 5 秒，避免刚切走页面又马上重连
+    enabled: Boolean(tenantId),
+    subscription: {
+      url: "/api/push/alarm",
+      request: { body: { tenantId } },
+      parse: JSON.parse,
+    },
+  });
+  return <span>{status}: {JSON.stringify(lastEvent?.data)}</span>;
+}
+```
+
+- 每次渲染直接写内联对象没关系：只要 `url`、`method`、`body` 等实际请求参数没变，就不会误触发重连。
+- 在 React 18+ 开发模式（StrictMode）下，组件会“挂载 → 卸载 → 再挂载”一次；把 `grace` 设为大于 `0` 就能避免连接被无谓断开。详见 [React](#react)。
+
 ## 该用哪个 API？
 
 先问自己：重复的是什么——消费者、订阅，还是标签页？
@@ -134,7 +161,8 @@ onUnmounted(dispose); // 必须，原因见下
 | --- | --- |
 | 一个消费者、订阅固定 | `new SSEClient(options)`，用完 `close()` |
 | 多个组件共享同一连接（固定或可变订阅） | `createSharedSSEClient()` |
-| Vue 组件 | `useSSE()` / `useSharedSSE()` |
+| Vue / React 组件 | `/vue` 或 `/react` 中的 `useSSE()` / `useSharedSSE()` |
+| 流式拉取 / 背压控制 | `for await (const msg of client)` 或 `client.messages({ overflowPolicy: "pause" })` |
 | 同一个流开在**多个标签页** | `/multi-tab` 中的 `createMultiTabSSE()` |
 | 同一页面多处监听，还想知道“当前最新值” | `client.fanout()` |
 | 要保留历史，或控制重绘频率 | `createRingBuffer()` + `createBatcher()` |
@@ -142,10 +170,12 @@ onUnmounted(dispose); // 必须，原因见下
 
 容易踩的坑：
 
+- **注意区分两个 `overflowPolicy`。** `limits.overflowPolicy`（`"close" | "drop"`）处理的是解析层
+  **单条 SSE 帧超长**；`client.messages({ overflowPolicy })`（`"drop-oldest" | "drop-newest" | "pause"`）
+  处理的是慢消费者 `for await` **队列溢出**。
 - **共享连接只有一个 `parse`。** 共享 key 由 `url`、`method`、`body`、`events` 和
   `resume.dedupe` 决定；谁先创建客户端，就用谁的 `parse`。解码方式不同，就用不同的 key。
-- **`grace` 不管订阅切换。** 它只在最后一次 `close()` 后延迟关闭连接（适合路由切换）。
-  key 一变就会重连，所以滑块这类高频输入要先防抖。
+- **`grace` 只在“没人监听了”的时候起作用。** 它指最后一个组件 `close()` 或卸载后再保留连接几秒（方便快速切回页面时直接复用）。如果订阅参数本身变了（比如切换筛选条件），还是会立刻重连——所以滑块这类高频输入要先防抖。
 - **`fanout()` 只保留每个事件的最新值**，不保留历史。
 - **ring buffer 存的是最近 N 条，不是最近 N 秒。**
 - **`multi-tab` 依赖 Web Locks 和 `BroadcastChannel`。** 缺任何一个，每个标签页就各自建连
@@ -208,16 +238,47 @@ client.on("POINT", (p) => batcher.push(p));
 `yieldEvery` 防止一个超大 chunk 长时间占住主线程；batcher 限制写状态的频率；ring buffer
 限制内存。完整示例见 [`demo/consumers/point-board/`](https://github.com/hesetiema/sse-client/blob/main/demo/consumers/point-board/main.js)。
 
-### AI / 逐字输出的流
+### AI / LLM 逐字流（与场景预设）
 
 ```ts
-new SSEClient({
+import { SSEClient, presets } from "@songfreedom/sse-client";
+
+const ac = new AbortController();
+const client = new SSEClient(presets.llm({
   url: "/api/chat",
-  request: { body: { prompt } },
-  stream: { endSignal: "[DONE]", reconnectOnEnd: false },
-  resume: { dedupe: true },                  // 重放的字会直接显示出来，需去重
-});
+  request: {
+    body: { prompt },
+    headers: () => ({ authorization: `Bearer ${getToken()}` }),
+  },
+}));
+
+// 一条一条读取；如果页面渲染忙不过来，会自动暂停读取，不会把内存撑爆。
+// 调用 ac.abort() 即可停止生成。
+for await (const msg of client.messages({
+  signal: ac.signal,
+  maxQueueSize: 64,
+  overflowPolicy: "pause",
+  closeOnReturn: true,
+})) {
+  appendToken(msg.data);
+}
 ```
+
+`presets.llm` 默认帮你配好了这些细节：
+
+- 用 `jsonParse` 解析 JSON；万一某条不是 JSON，自动保留原始文本不报错。
+- 记住最近 `10,000` 条消息 ID（`dedupe: true`），重连时即使服务端重发了上一个词，也不会重复显示。
+- 收到 `"[DONE]"` 或服务端正常发完就停止（`reconnectOnEnd: false`），不会傻乎乎一直重连。
+- 最多重试 3 次（等待间隔 `500 ms` → `5 s`），连接超过 `15s` 没响应或中途 `60s` 没数据就会判定超时失败。
+- 如果用户刷新页面后想从头回放一次还在进行中的 AI 任务，可以配合 [`createJoinClient`](#从头回放一次运行)。
+
+内置三种开箱即用的场景预设，你自己传的参数永远会覆盖预设默认值（直接用于 `new SSEClient()`、`createSharedSSEClient()`、`createMultiTabSSE()`、`useSSE()` 和 `useSharedSSE()` 都可以）：
+
+| 预设 | 适用场景 | 默认配置 |
+| --- | --- | --- |
+| `presets.telemetry(opts)` | IoT 测点 / 实时大屏（只关心最新值） | `jsonParse`、`dedupe: false`、`overflowPolicy: "drop"`、`yieldEvery: 50`、`connectTimeout: 10s`、`idleTimeout: 45s`、`reconnectOnEnd: true` |
+| `presets.reliable(opts)` | 告警 / 审计 / 日志流（不能丢、不能重） | `jsonParse`、`persist: true`、`dedupe: true`、`overflowPolicy: "close"`、`strictContentType: true`、`connectTimeout: 10s`、`idleTimeout: 45s`、`reconnectOnEnd: true` |
+| `presets.llm(opts)` | AI / LLM 逐字流式输出 | `jsonParse`、`dedupe: true`、`endSignal: "[DONE]"`、`reconnectOnEnd: false`、`retry: { max: 3, baseDelay: 500, maxDelay: 5s }`、`connectTimeout: 15s`、`idleTimeout: 60s` |
 
 ## API 参考
 
@@ -232,7 +293,7 @@ new SSEClient({
 | `autoStart` | `true` | 构造时立即连接 |
 | **`request`** | | |
 | `request.method` | `"POST"` | `"GET"` 或 `"POST"` |
-| `request.body` | — | 按 JSON 发送；字符串、`Blob`、`FormData` 原样发送。传函数则每次（重）连前重新求值，请保持无副作用 |
+| `request.body` | — | 按 JSON 发送；字符串、`Blob`、`FormData` 原样发送。传同步或异步函数则每次（重）连前重新求值，请保持无副作用 |
 | `request.headers` | — | 对象，或每次（重）连前调用的（可异步）函数 |
 | `request.credentials` | `"same-origin"` | 跨域且用 cookie 鉴权时设为 `"include"` |
 | `request.fetch` | 全局 `fetch` | 自定义传输 |
@@ -240,13 +301,14 @@ new SSEClient({
 | `resume.from` | — | 第一次请求使用的 `Last-Event-ID` |
 | `resume.persist` | — | 跨刷新保存续传位点。`true` 自动生成存储 key，字符串则直接作为 key。每秒最多写一次 |
 | `resume.storage` | `sessionStorage` | `persist` 的存储位置；`null` 表示禁用 |
-| `resume.dedupe` | `false` | 丢弃已投递过 id 的事件（防止重连时服务端重发最后一条导致重复）。逐字输出或日志流建议开启；“只关心最新值”的流不必开（记录 id 会占内存） |
+| `resume.dedupe` | `false` | 丢弃已投递过 id 的事件。`true` 默认使用 10,000 条的 FIFO 有界窗口；可传 `{ maxSize }` 调整上限（或 `{ maxSize: Infinity }`）。逐字输出或日志流建议开启；最新值流不必开 |
 | **`retry`** | | 传函数 `(ctx) => 毫秒 \| false` 时，下面几项不再生效 |
 | `retry.max` | `Infinity` | 最大重试次数 |
 | `retry.baseDelay` | `1000` | 首次重试延迟（ms） |
 | `retry.maxDelay` | `30000` | 退避上限（ms） |
 | `retry.stableAfter` | `10000` | 连接存活超过该时长，重试计数清零 |
 | **`stream`** | | |
+| `stream.connectTimeout` | `0`（关） | 建连超时（ms）：超过该时间仍未收到响应头则中止并重试（`SSEError.kind === "timeout"`） |
 | `stream.idleTimeout` | `0`（关） | 这么久没收到任何字节就重连。建议设为心跳间隔的 3 倍左右 |
 | `stream.rotate` | `0`（关） | 定时重连：毫秒数或 `{ interval, mode, timeout }`。`mode: "overlap"` 先建新连接再断旧连接，不留空档 |
 | `stream.pauseWhenHidden` | `false` | 标签页隐藏时断开 |
@@ -276,8 +338,29 @@ new SSEClient({
 | `close()` | 断开并停止重连 |
 | `restart()` | 重连，保留 `lastEventId` |
 | `setResumePoint(id)` | 设置**下一次**连接使用的 `Last-Event-ID` |
+| `messages(options?)` / `[Symbol.asyncIterator]()` | `for await` 异步迭代消费。支持 `signal`、`maxQueueSize`、`overflowPolicy`（`"drop-oldest"` 遥测最新值优先、`"drop-newest"` 日志保留头部、`"pause"` 暂停 `ReadableStream` 读取并将背压传导至 TCP 层）、`closeOnReturn` |
 | `fanout()` | 一条 `"*"` 监听转发给多个消费者，并记住每个事件的最新值，晚挂载的组件无需干等即可渲染（不留历史）：`on()`、`latest(event)`、`latestAll()`、`count()`、`dispose()` |
 | `use(plugin)` | 立即执行 `plugin(client)`；若返回函数，则在 `close()` 时执行 |
+
+### 流消费方式：推送、拉取与慢消费处理
+
+按你希望怎么接收消息来选就行：
+
+- **推送（事件回调）：** `client.on(event, handler)` / `once()` / `onMessage()`——来一条处理一条，适合告警、看板等实时界面。
+- **共享最新值（`fanout`）：** `client.fanout()` 只监听一次连接，然后分发给页面里多个模块，并记住每个事件的最新值，晚挂载的组件一上来就能显示内容（不留历史）。
+- **拉取（`for await`）：** `for await (const msg of client)` 或 `client.messages(options)`——一条一条按顺序拿，适合 AI 逐字渲染，或者处理速度可能慢于服务端推送的异步任务。
+
+`client.messages(options)` 支持：`signal`（`AbortSignal`）、`maxQueueSize`（默认 `Infinity`）、`overflowPolicy`（默认 `"drop-oldest"`）和 `closeOnReturn`（默认 `false`，`break` 退出循环时不会影响同一连接上的其他监听者）。
+
+如果设置了 `maxQueueSize`，而你的代码消费速度跟不上服务端发送速度：
+
+| `messages({ overflowPolicy })` | 怎么处理 | 适用场景 |
+| --- | --- | --- |
+| `"drop-oldest"`（默认） | 丢掉排队最久的消息，给新消息腾位置 | 实时测点 / 仪表盘（只关心最新值） |
+| `"drop-newest"` | 队列满了就暂时丢掉新来的消息 | 日志 / 审计（优先保住最前面那批） |
+| `"pause"` | 先暂停从网络读取，等你的循环处理完再继续读（也就是常说的“背压”） | AI 逐字流或任何不能丢消息的场景 |
+
+> 提示：这和 `limits.overflowPolicy`（`"close" | "drop"`）不是一回事——后者只在**单条 SSE 消息**超过 `limits.maxBufferSize` 时起作用。
 
 ### 错误
 
@@ -287,6 +370,7 @@ new SSEClient({
 | --- | --- | --- |
 | `http` | 非 2xx 响应（`error.status`） | 仅 408、425、429、5xx |
 | `network` | DNS 失败、连接被重置等 | 是 |
+| `timeout` | 触发 `stream.connectTimeout`（建连超时） | 是 |
 | `heartbeat` | 触发 `idleTimeout` | 是 |
 | `protocol` | content-type 不对、消息超长、响应体不可读 | 否 |
 | `aborted` | 标签页隐藏、断网、手动关闭 | 否 |
@@ -340,6 +424,31 @@ const { status, dispose } = useSharedSSE({
   subscription: () => ({ url: "/api/push", request: { body: { floorId: floor.value } } }),
 });
 onUnmounted(dispose);
+```
+
+### React
+
+从 `@songfreedom/sse-client/react` 导入（`react >= 18` 可选 peer 依赖）：
+
+| | `useSSE(options)` | `useSharedSSE(options)` |
+| --- | --- | --- |
+| 适用 | 单个组件独立连接 | 多组件共享连接（把 `grace` 设为大于 `0`，组件卸载后先保留连接一会，避免路由切换和 React 开发模式二次挂载时反复重连） |
+| 选项 | 客户端选项 + `enabled` | `subscription`（`SSEClientOptions \| null`）、`enabled`、`grace`、`keyOf`、`create` |
+| 返回 | `status`、`lastEvent`、`error`、`client`、`on`、`onGap`、`onResume`、`start`、`stop`、`restart` | 同左，另有 `key` |
+
+内部通过 `deriveShareKey` 计算订阅 key，组件重渲染时传入内联对象不会误触发重连。
+
+```tsx
+import { useSharedSSE } from "@songfreedom/sse-client/react";
+
+function FloorPanel({ floorId }: { floorId: string }) {
+  const { status, lastEvent } = useSharedSSE({
+    grace: 5_000,
+    enabled: Boolean(floorId),
+    subscription: { url: "/api/push", request: { body: { floorId } }, parse: JSON.parse },
+  });
+  return <div>{status}: {JSON.stringify(lastEvent?.data)}</div>;
+}
 ```
 
 ### 多标签页

@@ -64,6 +64,96 @@ describe("request options", () => {
     client.close();
   });
 
+  it("supports an async body factory and re-evaluates it on reconnect", async () => {
+    let token = "t1";
+    const bodies: unknown[] = [];
+    const fetchMock = vi.fn((_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return Promise.resolve(hangingResponse(init));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    let calls = 0;
+    const bodyFactory = async () => {
+      calls += 1;
+      return { token };
+    };
+    const client = new SSEClient({
+      url: "/s",
+      request: { body: bodyFactory },
+      resume: { persist: true },
+    });
+    await vi.waitFor(() => expect(bodies.length).toBe(1));
+    expect(bodies[0]).toEqual({ token: "t1" });
+    // AsyncFunction is not redundantly invoked during synchronous persist key derivation.
+    expect(calls).toBe(1);
+
+    token = "t2";
+    client.restart();
+    await vi.waitFor(() => expect(bodies.length).toBe(2));
+    expect(bodies[1]).toEqual({ token: "t2" });
+    expect(calls).toBe(2);
+    client.close();
+  });
+
+  it("aborts and retries when connectTimeout expires before headers arrive", async () => {
+    let attempt = 0;
+    const fetchMock = vi.fn((_url: string, init: RequestInit) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          });
+        });
+      }
+      return Promise.resolve(hangingResponse(init, ["data: ok\n\n"]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const errors: Array<{ kind: string; retryable: boolean }> = [];
+    const received: unknown[] = [];
+    const client = new SSEClient({
+      url: "/s",
+      stream: { connectTimeout: 30 },
+      retry: { baseDelay: 5 },
+      hooks: {
+        error: (err) => errors.push({ kind: err.kind, retryable: err.retryable }),
+        message: (msg) => received.push(msg.data),
+      },
+    });
+
+    await vi.waitFor(() => expect(received).toEqual(["ok"]));
+    client.close();
+
+    expect(errors).toEqual([{ kind: "timeout", retryable: true }]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not report timeout when closed before connectTimeout fires", async () => {
+    const fetchMock = vi.fn((_url: string, init: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => {
+          reject(new DOMException("aborted", "AbortError"));
+        });
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const errors: string[] = [];
+    const client = new SSEClient({
+      url: "/s",
+      stream: { connectTimeout: 200 },
+      hooks: { error: (err) => errors.push(err.kind) },
+    });
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    client.close();
+    await client.done;
+
+    expect(errors).toEqual([]);
+  });
+
   it("reads the same settings from the request group", async () => {
     const fetchMock = vi.fn((_url: string, init: RequestInit) => Promise.resolve(hangingResponse(init)));
     vi.stubGlobal("fetch", fetchMock);
@@ -98,6 +188,7 @@ describe("option groups", () => {
       resume: { from: "7", persist: "alarm", storage: null },
       retry: { max: 3, baseDelay: 250, maxDelay: 1_000, stableAfter: 5_000 },
       stream: {
+        connectTimeout: 5_000,
         idleTimeout: 12_000,
         rotate: { interval: 60_000, mode: "overlap", timeout: 2_000 },
         pauseWhenHidden: true,
@@ -122,6 +213,7 @@ describe("option groups", () => {
       retryBaseDelay: 250,
       retryMaxDelay: 1_000,
       stableAfter: 5_000,
+      connectTimeout: 5_000,
       idleTimeout: 12_000,
       rotateInterval: 60_000,
       rotateMode: "overlap",
@@ -223,5 +315,19 @@ describe("share keys", () => {
     // Nothing on the wire changes, so the decoder must not split the connection.
     const withParse = deriveShareKey({ url: "/s", request: { body: { a: 1 } }, parse: JSON.parse });
     expect(withParse).toBe(base);
+
+    // Bounded dedupe: `true` and `{ maxSize: 10_000 }` resolve to the same cap.
+    const dedupeBool = deriveShareKey({ url: "/s", resume: { dedupe: true } });
+    const dedupeDefaultObj = deriveShareKey({ url: "/s", resume: { dedupe: { maxSize: 10_000 } } });
+    const dedupeSmall = deriveShareKey({ url: "/s", resume: { dedupe: { maxSize: 100 } } });
+    expect(dedupeDefaultObj).toBe(dedupeBool);
+    expect(dedupeSmall).not.toBe(dedupeBool);
+
+    // Async body factories returning a rejected promise must not leak unhandled rejections.
+    const asyncKey = deriveShareKey({
+      url: "/s",
+      request: { body: () => Promise.reject(new Error("ignored in sync key")) },
+    });
+    expect(typeof asyncKey).toBe("string");
   });
 });

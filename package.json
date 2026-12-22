@@ -4,7 +4,7 @@
   "private": false,
   "packageManager": "pnpm@9.15.4",
   "type": "module",
-  "description": "Dependency-free Server-Sent Events client: fetch transport, typed event routing, reconnect with Last-Event-ID resume, idle watchdog and shared connections",
+  "description": "Zero-dependency SSE client for browsers and Node 18+: fetch transport, typed events, for-await streaming with backpressure, auto-reconnect with Last-Event-ID resume, Vue/React hooks, and AI/LLM presets",
   "keywords": [
     "sse",
     "server-sent-events",
@@ -12,7 +12,10 @@
     "fetch",
     "stream",
     "reconnect",
+    "llm",
+    "ai",
     "vue",
+    "react",
     "typescript"
   ],
   "license": "MIT",
@@ -27,6 +30,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./vue": "./src/vue.ts",
+    "./react": "./src/react.ts",
     "./testing": "./src/testing.ts",
     "./multi-tab": "./src/multi-tab.ts"
   },
@@ -53,18 +57,24 @@
     "node": ">=18"
   },
   "peerDependencies": {
+    "react": ">=18.0.0",
     "vue": "^3.3.0"
   },
   "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
     "vue": {
       "optional": true
     }
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",
+    "@types/react": "^19.3.4",
     "@vitest/coverage-v8": "^2.1.8",
     "eslint": "^9.17.0",
     "eslint-config-prettier": "^10.1.0",
+    "react": "^19.3.1",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.18.0",
     "vitest": "^2.1.8",

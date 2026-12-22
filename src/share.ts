@@ -1,7 +1,9 @@
 import type { ConnectionSubscriptions } from "./emitter.js";
 import { SSEClient, type SSEClientOptions } from "./client.js";
+import { resolveDedupeLimit } from "./cursor.js";
 import { hashKey, stringifyForKey } from "./hash.js";
 import { normalizeOptions } from "./options.js";
+import { resolveBodyOptionSync } from "./transport.js";
 import type {
   SSEEventMap,
   SSEGapInfo,
@@ -57,8 +59,7 @@ export function deriveShareKey(options: SSEClientOptions, keyOptions: KeyOptions
   const resolved = normalizeOptions(options);
   // A body factory is resolved here as well: `configure()` runs when the reactive
   // source changes, so the key follows filters and instance ids.
-  const body =
-    typeof resolved.body === "function" ? (resolved.body as () => unknown)() : resolved.body;
+  const body = resolveBodyOptionSync(resolved.body);
   return hashKey(
     stringifyForKey(
       {
@@ -68,7 +69,7 @@ export function deriveShareKey(options: SSEClientOptions, keyOptions: KeyOptions
         events: resolved.events ?? null,
         // Also changes what a consumer receives: a deduping consumer must not end
         // up behind a connection that never suppresses anything.
-        dedupe: resolved.dedupe ?? false,
+        dedupe: resolveDedupeLimit(resolved.dedupe),
       },
       sortArrays,
     ),

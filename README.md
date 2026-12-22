@@ -6,9 +6,11 @@ English · [简体中文](https://github.com/hesetiema/sse-client/blob/main/READ
 [![license](https://img.shields.io/npm/l/%40songfreedom%2Fsse-client)](https://github.com/hesetiema/sse-client/blob/main/LICENSE)
 [![minzip size](https://img.shields.io/bundlephobia/minzip/%40songfreedom%2Fsse-client)](https://bundlephobia.com/package/@songfreedom/sse-client)
 
-A small, dependency-free Server-Sent Events client for the browser: `fetch` transport,
-typed event routing, automatic reconnect with `Last-Event-ID` resume, an idle watchdog,
-and connections shared across components and tabs.
+A small, dependency-free Server-Sent Events (SSE) client for browsers and Node 18+:
+uses `fetch` (so you can send POST bodies and auth headers), supports `for await`
+reading that slows down automatically when your code can't keep up, reconnects with
+`Last-Event-ID` resume, detects silent/stuck connections, and shares one connection
+across components or tabs — great for both live dashboards and AI chat streaming.
 
 ```ts
 import { SSEClient } from "@songfreedom/sse-client";
@@ -42,6 +44,7 @@ It needs only `fetch` and `ReadableStream`.
 - [Which API do I need?](#which-api-do-i-need)
 - [Recipes](#recipes)
 - [API reference](#api-reference)
+  - [Consuming streams: push, pull & slow consumers](#consuming-streams-push-pull--slow-consumers)
 - [Not losing events: gap vs resume](#not-losing-events-gap-vs-resume)
 - [What the server must do](#what-the-server-must-do)
 - [Examples and demo](#examples-and-demo)
@@ -53,14 +56,17 @@ It needs only `fetch` and `ReadableStream`.
 pnpm add @songfreedom/sse-client
 # Vue entry: vue is an optional peer dependency
 pnpm add @songfreedom/sse-client vue
+# React entry: react is an optional peer dependency
+pnpm add @songfreedom/sse-client react
 ```
 
 Works in every evergreen browser, and in Node 18+ (SSR, tests).
 
 | Import path | Contains |
 | --- | --- |
-| `@songfreedom/sse-client` | `SSEClient`, sharing helpers, batcher, ring buffer, parser |
+| `@songfreedom/sse-client` | `SSEClient`, `presets`, sharing helpers, batcher, ring buffer, parser |
 | `@songfreedom/sse-client/vue` | `useSSE`, `useSharedSSE` |
+| `@songfreedom/sse-client/react` | `useSSE`, `useSharedSSE` |
 | `@songfreedom/sse-client/multi-tab` | `createMultiTabSSE` (kept separate so it is not bundled unless used) |
 | `@songfreedom/sse-client/testing` | `createMockSSEFetch` and test-only registry helpers |
 
@@ -129,6 +135,28 @@ onUnmounted(dispose); // required, see below
 
 - **Share a connection across components** with `useSharedSSE` (see [Vue](#vue)).
 
+### React
+
+```tsx
+import { useSharedSSE } from "@songfreedom/sse-client/react";
+
+function AlarmBadge({ tenantId }: { tenantId: string }) {
+  const { status, lastEvent } = useSharedSSE({
+    grace: 5_000, // stay connected 5s after unmount so route switches don't immediately reconnect
+    enabled: Boolean(tenantId),
+    subscription: {
+      url: "/api/push/alarm",
+      request: { body: { tenantId } },
+      parse: JSON.parse,
+    },
+  });
+  return <span>{status}: {JSON.stringify(lastEvent?.data)}</span>;
+}
+```
+
+- Passing a new inline object on every render is fine: the library only reconnects when the actual subscription (`url`, `method`, `body`, etc.) changes.
+- In React 18+ development mode (StrictMode), React mounts → unmounts → remounts components; keeping `grace` above `0` stops that from tearing down the connection. See [React](#react).
+
 ## Which API do I need?
 
 Ask what is being duplicated: the consumer, the subscription, or the tab.
@@ -137,7 +165,8 @@ Ask what is being duplicated: the consumer, the subscription, or the tab.
 | --- | --- |
 | One consumer, fixed subscription | `new SSEClient(options)`, and `close()` when done |
 | Several components sharing a connection (fixed or changing subscription) | `createSharedSSEClient()` |
-| Vue component | `useSSE()` / `useSharedSSE()` |
+| Vue / React component | `useSSE()` / `useSharedSSE()` from `/vue` or `/react` |
+| Pull-based / backpressure stream | `for await (const msg of client)` or `client.messages({ overflowPolicy: "pause" })` |
 | Same stream in **several tabs** | `createMultiTabSSE()` from `/multi-tab` |
 | Many listeners in one tab, plus "what is the latest value?" | `client.fanout()` |
 | Keep history or throttle repaints | `createRingBuffer()` + `createBatcher()` |
@@ -145,12 +174,14 @@ Ask what is being duplicated: the consumer, the subscription, or the tab.
 
 Easy mistakes:
 
+- **Two different `overflowPolicy` options exist.** `limits.overflowPolicy` (`"close" | "drop"`)
+  controls oversized *single SSE frames* at the parser layer; `client.messages({ overflowPolicy })`
+  (`"drop-oldest" | "drop-newest" | "pause"`) controls *queue overflow* for a slow `for await`
+  consumer.
 - **Shared connections share one `parse`.** The share key covers `url`, `method`, `body`,
   `events` and `resume.dedupe`; whichever consumer creates the client first decides
   `parse`. If two consumers decode differently, give them different keys.
-- **`grace` does not cover subscription changes.** It only delays closing after the last
-  `close()` (useful for route changes). Changing the key always reconnects, so debounce
-  fast-changing inputs such as sliders.
+- **`grace` only delays closing when *nobody* is listening.** It keeps an idle connection open for a few seconds after the last `close()` / unmount (so quick route changes don't reconnect). Changing the subscription itself (like switching a filter) always reconnects right away, so debounce fast inputs like sliders.
 - **`fanout()` keeps only the latest value per event**, not history.
 - **A ring buffer holds the last N items, not the last N seconds.**
 - **`multi-tab` needs Web Locks and `BroadcastChannel`.** Without them each tab simply opens
@@ -215,16 +246,47 @@ client.on("POINT", (p) => batcher.push(p));
 often you write to state; the ring buffer caps memory. See
 [`demo/consumers/point-board/`](https://github.com/hesetiema/sse-client/blob/main/demo/consumers/point-board/main.js).
 
-### AI / token streams
+### AI / LLM token streams (and ready-made presets)
 
 ```ts
-new SSEClient({
+import { SSEClient, presets } from "@songfreedom/sse-client";
+
+const ac = new AbortController();
+const client = new SSEClient(presets.llm({
   url: "/api/chat",
-  request: { body: { prompt } },
-  stream: { endSignal: "[DONE]", reconnectOnEnd: false },
-  resume: { dedupe: true },                  // a replayed token would be visible
-});
+  request: {
+    body: { prompt },
+    headers: () => ({ authorization: `Bearer ${getToken()}` }),
+  },
+}));
+
+// Read tokens one by one; if your UI is busy, reading pauses instead of piling up in memory.
+// Call ac.abort() to stop generation cleanly.
+for await (const msg of client.messages({
+  signal: ac.signal,
+  maxQueueSize: 64,
+  overflowPolicy: "pause",
+  closeOnReturn: true,
+})) {
+  appendToken(msg.data);
+}
 ```
+
+What `presets.llm` sets up for you automatically:
+
+- Parses JSON payloads (and falls back to raw text if a message isn't JSON).
+- Remembers the last `10,000` message IDs (`dedupe: true`) so a reconnect never prints the same token twice.
+- Stops cleanly when the server sends `"[DONE]"` or closes the stream (`reconnectOnEnd: false`) instead of reconnecting forever.
+- Retries up to 3 times (`500 ms` → `5 s`), with a `15s` connect timeout and a `60s` idle timeout, so a stuck model endpoint fails predictably.
+- Need a freshly opened tab to replay an in-progress AI run from the beginning? Use [`createJoinClient`](#replaying-a-run-from-the-start).
+
+Three built-in presets cover the most common cases — anything you pass always overrides the preset defaults (works with `new SSEClient()`, `createSharedSSEClient()`, `createMultiTabSSE()`, `useSSE()` and `useSharedSSE()`):
+
+| Preset | Best for | Defaults |
+| --- | --- | --- |
+| `presets.telemetry(opts)` | IoT sensors / live dashboards (latest value matters most) | `jsonParse`, `dedupe: false`, `overflowPolicy: "drop"`, `yieldEvery: 50`, `connectTimeout: 10s`, `idleTimeout: 45s`, `reconnectOnEnd: true` |
+| `presets.reliable(opts)` | Alarms / audit logs (no silent loss or duplicates) | `jsonParse`, `persist: true`, `dedupe: true`, `overflowPolicy: "close"`, `strictContentType: true`, `connectTimeout: 10s`, `idleTimeout: 45s`, `reconnectOnEnd: true` |
+| `presets.llm(opts)` | AI / LLM word-by-word streaming | `jsonParse`, `dedupe: true`, `endSignal: "[DONE]"`, `reconnectOnEnd: false`, `retry: { max: 3, baseDelay: 500, maxDelay: 5s }`, `connectTimeout: 15s`, `idleTimeout: 60s` |
 
 ## API reference
 
@@ -239,7 +301,7 @@ Only `url` is required. Options are grouped by what they affect.
 | `autoStart` | `true` | Connect in the constructor |
 | **`request`** | | |
 | `request.method` | `"POST"` | `"GET"` or `"POST"` |
-| `request.body` | — | Sent as JSON; strings, `Blob` and `FormData` pass through. A function is re-evaluated before every (re)connect — keep it pure |
+| `request.body` | — | Sent as JSON; strings, `Blob` and `FormData` pass through. A sync or async function is re-evaluated before every (re)connect — keep it pure |
 | `request.headers` | — | Object, or a (possibly async) function re-evaluated before every (re)connect |
 | `request.credentials` | `"same-origin"` | Use `"include"` for cross-origin cookie auth |
 | `request.fetch` | global `fetch` | Custom transport |
@@ -247,13 +309,14 @@ Only `url` is required. Options are grouped by what they affect.
 | `resume.from` | — | `Last-Event-ID` for the first request |
 | `resume.persist` | — | Keep the resume point across reloads. `true` derives a storage key; a string is used as the key. Writes at most once per second |
 | `resume.storage` | `sessionStorage` | Where `persist` writes; `null` disables it |
-| `resume.dedupe` | `false` | Suppress events whose id was already delivered (when a server replays the last event on reconnect). Turn on for token/log streams where a duplicate shows up on screen; leave off for "latest value" streams since it keeps seen ids in memory |
+| `resume.dedupe` | `false` | Suppress events whose id was already delivered. `true` uses a bounded FIFO window of 10,000 ids; pass `{ maxSize }` to tune it (or `{ maxSize: Infinity }`). Turn on for token/log streams; leave off for latest-value streams |
 | **`retry`** | | A function `(ctx) => ms \| false` replaces the knobs below |
 | `retry.max` | `Infinity` | Maximum retries |
 | `retry.baseDelay` | `1000` | First retry delay (ms) |
 | `retry.maxDelay` | `30000` | Backoff ceiling (ms) |
 | `retry.stableAfter` | `10000` | A connection that lived this long resets the retry count |
 | **`stream`** | | |
+| `stream.connectTimeout` | `0` (off) | Abort and retry if response headers do not arrive within this many ms (`SSEError.kind === "timeout"`) |
 | `stream.idleTimeout` | `0` (off) | Reconnect if no bytes arrive for this long. Use ~3× the heartbeat interval |
 | `stream.rotate` | `0` (off) | Reconnect on a schedule: `ms` or `{ interval, mode, timeout }`. `mode: "overlap"` opens the new connection before closing the old one (no gap) |
 | `stream.pauseWhenHidden` | `false` | Disconnect while the tab is hidden |
@@ -284,8 +347,29 @@ refused, see [ids](#ids-must-survive-the-round-trip)), `duplicates` (replays rem
 | `close()` | Disconnect and stop reconnecting |
 | `restart()` | Reconnect, keeping `lastEventId` |
 | `setResumePoint(id)` | Set the `Last-Event-ID` for the **next** connection |
+| `messages(options?)` / `[Symbol.asyncIterator]()` | Consume messages with `for await`. Options: `signal`, `maxQueueSize`, `overflowPolicy` (`"drop-oldest"` for telemetry, `"drop-newest"` to keep head of logs, `"pause"` to suspend `ReadableStream` reads and propagate TCP backpressure), `closeOnReturn` |
 | `fanout()` | Broadcast one `"*"` listener to many consumers and keep the latest value per event so late-mounting components can render immediately (no history): `on()`, `latest(event)`, `latestAll()`, `count()`, `dispose()` |
 | `use(plugin)` | `plugin(client)` runs now; a returned function runs on `close()` |
+
+### Consuming streams: push, pull & slow consumers
+
+Pick how you want to receive messages:
+
+- **Push (callbacks):** `client.on(event, handler)` / `once()` / `onMessage()` — react immediately as events arrive. Good for alarms and live UIs.
+- **Shared latest value (`fanout`):** `client.fanout()` listens once and forwards to many parts of the page, remembering the latest value of each event so components mounted later don't start blank (no history).
+- **Pull (`for await`):** `for await (const msg of client)` or `client.messages(options)` — process messages one at a time in order. Good for AI token output and async tasks that may be slower than the server.
+
+`client.messages(options)` accepts `signal` (`AbortSignal`), `maxQueueSize` (default `Infinity`), `overflowPolicy` (default `"drop-oldest"`), and `closeOnReturn` (default `false`, so `break`ing out of the loop won't close the connection for other listeners).
+
+If you set `maxQueueSize` and your code falls behind the server:
+
+| `messages({ overflowPolicy })` | What happens | Best for |
+| --- | --- | --- |
+| `"drop-oldest"` *(default)* | Drops the oldest waiting message to keep room for new ones | Live sensors / charts where only the newest value matters |
+| `"drop-newest"` | Ignores incoming messages until there's room | Logs / audits where you want to keep the earliest entries |
+| `"pause"` | Pauses reading from the network until your loop catches up | AI token streams or anything that must not drop messages |
+
+> Note: this is separate from `limits.overflowPolicy` (`"close" | "drop"`), which only applies when a *single SSE message* is bigger than `limits.maxBufferSize`.
 
 ### Errors
 
@@ -295,6 +379,7 @@ refused, see [ids](#ids-must-survive-the-round-trip)), `duplicates` (replays rem
 | --- | --- | --- |
 | `http` | Non-2xx response (`error.status`) | Only 408, 425, 429, 5xx |
 | `network` | DNS failure, reset connection… | Yes |
+| `timeout` | `stream.connectTimeout` expired before response headers arrived | Yes |
 | `heartbeat` | `idleTimeout` reached | Yes |
 | `protocol` | Wrong content type, oversized message, unreadable body | No |
 | `aborted` | Hidden tab, offline, manual close | No |
@@ -350,6 +435,31 @@ const { status, dispose } = useSharedSSE({
   subscription: () => ({ url: "/api/push", request: { body: { floorId: floor.value } } }),
 });
 onUnmounted(dispose);
+```
+
+### React
+
+Import from `@songfreedom/sse-client/react` (`react >= 18` optional peer dependency):
+
+| | `useSSE(options)` | `useSharedSSE(options)` |
+| --- | --- | --- |
+| Use for | One component, standalone connection | Shared connection across components (with `grace > 0`, keeps the connection alive briefly after unmount so route switches and React dev double-mounts don't reconnect) |
+| Options | Client options + `enabled` | `subscription` (`SSEClientOptions \| null`), `enabled`, `grace`, `keyOf`, `create` |
+| Returns | `status`, `lastEvent`, `error`, `client`, `on`, `onGap`, `onResume`, `start`, `stop`, `restart` | Same, plus `key` |
+
+Inline option objects are keyed via `deriveShareKey`, so re-renders do not reconnect unless the subscription actually changes.
+
+```tsx
+import { useSharedSSE } from "@songfreedom/sse-client/react";
+
+function FloorPanel({ floorId }: { floorId: string }) {
+  const { status, lastEvent } = useSharedSSE({
+    grace: 5_000,
+    enabled: Boolean(floorId),
+    subscription: { url: "/api/push", request: { body: { floorId } }, parse: JSON.parse },
+  });
+  return <div>{status}: {JSON.stringify(lastEvent?.data)}</div>;
+}
 ```
 
 ### Multiple tabs

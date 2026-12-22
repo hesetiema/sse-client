@@ -33,8 +33,8 @@ export interface RequestOptions {
   /**
    * Request body. Serialized as JSON, or passed through when it is a string / Blob / FormData.
    *
-   * Pass a function to recompute the body before every (re)connect — the same
-   * contract `headers` has. This is how a subscription follows reactive filters
+   * Pass a function (sync or async) to recompute the body before every (re)connect — the same
+   * contract `headers` has. This is how a subscription follows reactive filters, signed payloads
    * or instance ids without rebuilding the client:
    * `body: () => [{ floorId: floor.value }]`.
    */
@@ -53,6 +53,15 @@ export interface RequestOptions {
   credentials?: RequestCredentials;
   /** Inject a fetch implementation, defaults to the global `fetch`. */
   fetch?: FetchLike;
+}
+
+/** Bounded replay-suppression settings for `resume.dedupe`. */
+export interface DedupeOptions {
+  /**
+   * Maximum number of event ids retained in memory (FIFO eviction), defaults to 10_000.
+   * Keeps memory bounded on long-lived streams while still catching recent replays.
+   */
+  maxSize?: number;
 }
 
 /** Where the next connection resumes from, and whether that survives a reload. */
@@ -79,15 +88,16 @@ export interface ResumeOptions {
    * Defaults to `false`: the client reports the replay through `hooks.resume`
    * (`skipped === 0`) instead of dropping it.
    *
-   * Turn it on for **token streams** — an AI reply, a log tail — where a replayed
-   * event corrupts the rendered output and the user can see it. Leave it off for
-   * **latest-value streams** (IoT points, device state): a duplicate is harmless,
-   * and deduping costs one retained id per event for the client's lifetime.
+   * Pass `true` for a bounded FIFO window of 10,000 ids, or `{ maxSize }` to
+   * tune the cap. Turn it on for **token streams** — an AI reply, a log tail —
+   * where a replayed event corrupts the rendered output and the user can see it.
+   * Leave it off for **latest-value streams** (IoT points, device state): a
+   * duplicate is harmless, and deduping costs one retained id per event up to `maxSize`.
    *
    * A resume point restored from storage cannot suppress the first replay, because
    * this instance never delivered that event itself.
    */
-  dedupe?: boolean;
+  dedupe?: boolean | DedupeOptions;
 }
 
 /**
@@ -125,6 +135,11 @@ export interface RotateOptions {
 
 /** Lifecycle of the stream itself: health checks, rotation, and clean shutdown. */
 export interface StreamOptions {
+  /**
+   * Connection establishment timeout in milliseconds: abort and retry if response
+   * headers do not arrive within this time. `0` disables it.
+   */
+  connectTimeout?: number;
   /**
    * Idle timeout in milliseconds: reconnect when no bytes arrived for this long.
    * `0` disables it. Two to three times the server heartbeat interval is a good value.
@@ -273,7 +288,8 @@ export interface ResolvedSSEClientOptions {
   resumeFrom?: string;
   persistKey?: string | boolean;
   persistStorage?: ResumeStorage | null;
-  dedupe?: boolean;
+  dedupe?: boolean | DedupeOptions;
+  connectTimeout?: number;
   idleTimeout?: number;
   rotateInterval?: number;
   rotateMode?: "restart" | "overlap";
@@ -327,6 +343,7 @@ export function normalizeOptions(options: SSEClientOptions): ResolvedSSEClientOp
     persistKey: resume.persist,
     persistStorage: resume.storage,
     dedupe: resume.dedupe,
+    connectTimeout: stream.connectTimeout,
     idleTimeout: stream.idleTimeout,
     rotateInterval: rotate?.interval,
     rotateMode: rotate?.mode,

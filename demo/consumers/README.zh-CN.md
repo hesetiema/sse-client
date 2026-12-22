@@ -12,9 +12,9 @@ pnpm build && pnpm demo:server
 | 目录 | 场景 | 用到的 API | 试试看 |
 | --- | --- | --- | --- |
 | `alarm-center/` | 告警列表，一条都不能丢 | `SSEClient`、函数式请求头、自定义 `retry`、`resume.persist`、`hooks.gap` / `hooks.resume` | 连接中按 F5：自动续传，日志显示 `skipped=1`（无缝衔接）。再对服务端 `POST /auth/revoke`，观察 401 自愈 |
-| `point-board/` | 高频看板，内存保持平稳 | `createBatcher`、`fanout()`、`createRingBuffer`、`yieldEvery` | 选 `burst`，每批条数设为 2000，对比 `yieldEvery` 为 0 和 20 |
+| `point-board/` | 高频看板，内存保持平稳 | `createBatcher`（合并刷新）、`fanout()`（共享最新值）、`createRingBuffer`（只留最近 N 条）、`yieldEvery`（防卡顿） | 选 `burst`，每批条数设为 2000，对比 `yieldEvery` 为 0 和 20 |
 | `multi-tab/` | 大屏在多个标签页打开 | `createMultiTabSSE` | 在两个标签页打开：一个 `leader`、一个 `follower`，只有一条连接。关掉 leader，观察接管 |
-| `vue-shared/` | Vue 多组件、切换租户 | `useSharedSSE`、`subscription` getter、`grace` | 切换租户：共享 key 改变，旧连接被释放 |
+| `vue-shared/` | Vue 多组件、切换租户 | `useSharedSSE`、`subscription` getter、`grace`（卸载后延迟断开） | 切换租户：共享 key 改变，旧连接被释放 |
 
 `shared/` 存放 token 工具和配置面板，本身不是示例。
 

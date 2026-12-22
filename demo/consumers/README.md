@@ -13,9 +13,9 @@ pnpm build && pnpm demo:server
 | Folder | Scenario | Uses | Try this |
 | --- | --- | --- | --- |
 | `alarm-center/` | Alarm list where no event may be lost | `SSEClient`, header function, custom `retry`, `resume.persist`, `hooks.gap` / `hooks.resume` | Press F5 while connected: it resumes and logs `skipped=1` (a clean continuation). Then `POST /auth/revoke` on the server and watch the 401 heal itself |
-| `point-board/` | High-frequency dashboard with flat memory | `createBatcher`, `fanout()`, `createRingBuffer`, `yieldEvery` | Pick `burst`, set the batch size to 2000, compare `yieldEvery` 0 and 20 |
+| `point-board/` | High-frequency dashboard with flat memory | `createBatcher` (throttle updates), `fanout()` (share latest values), `createRingBuffer` (keep last N items), `yieldEvery` (avoid blocking the UI) | Pick `burst`, set the batch size to 2000, compare `yieldEvery` 0 and 20 |
 | `multi-tab/` | Big screen opened in several tabs | `createMultiTabSSE` | Open it in two tabs: one `leader`, one `follower`, one connection. Close the leader and watch the takeover |
-| `vue-shared/` | Vue components, switching tenants | `useSharedSSE`, `subscription` getter, `grace` | Switch tenants: the share key changes and the old connection is released |
+| `vue-shared/` | Vue components, switching tenants | `useSharedSSE`, `subscription` getter, `grace` (keep connection open briefly after unmount) | Switch tenants: the share key changes and the old connection is released |
 
 `shared/` holds the token helper and the config panel; it is not an example itself.
 

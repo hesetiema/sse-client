@@ -27,6 +27,7 @@ const published = {
   exports: {
     ".": { types: "./index.d.ts", default: "./index.js" },
     "./vue": { types: "./vue.d.ts", default: "./vue.js" },
+    "./react": { types: "./react.d.ts", default: "./react.js" },
     "./testing": { types: "./testing.d.ts", default: "./testing.js" },
     "./multi-tab": { types: "./multi-tab.d.ts", default: "./multi-tab.js" },
   },

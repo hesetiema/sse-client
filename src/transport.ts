@@ -18,45 +18,83 @@ export class Transport {
    *   token refresh was pending is the one that is sent.
    */
   async open(signal: AbortSignal, resumeId: () => string): Promise<Response> {
-    const { method = "POST", fetch: fetchImpl } = this.options;
-    // Recomputed per attempt: a body factory is how filters/instance ids change
-    // without rebuilding the client.
-    const body = resolveBodyOption(this.options.body);
-    const init: RequestInit = {
-      method,
-      headers: await this.headers(resumeId),
-      body: method === "GET" || body === undefined ? undefined : serializeBody(body),
-      signal,
-      cache: "no-store",
-      credentials: this.options.credentials ?? "same-origin",
-    };
+    const { method = "POST", fetch: fetchImpl, connectTimeout = 0 } = this.options;
+    const timeoutMs = connectTimeout > 0 ? connectTimeout : 0;
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let effectiveSignal = signal;
+    let cleanupAbort: (() => void) | null = null;
 
-    const response = fetchImpl
-      ? await fetchImpl(this.options.url, init)
-      : await fetch(this.options.url, init);
-
-    if (!response.ok) {
-      throw new SSEError(`SSE request failed: HTTP ${response.status}`, {
-        kind: "http",
-        status: response.status,
-        retryable: isRetryableStatus(response.status),
-        // A 429/503 usually knows better than the backoff curve when to come back.
-        retryAfter: parseRetryAfter(response.headers.get("retry-after")),
-      });
-    }
-    if (this.options.strictContentType !== false) {
-      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-      if (!contentType.startsWith(EVENT_STREAM_CONTENT_TYPE)) {
-        // Two usual causes: a gateway/auth page returned HTML, or the backend
-        // did not declare produces.
-        throw new SSEError(
-          `SSE response content-type is not ${EVENT_STREAM_CONTENT_TYPE} (got "${contentType || "(empty)"}")`,
-          { kind: "protocol", status: response.status, retryable: false },
-        );
+    if (timeoutMs > 0) {
+      const controller = new AbortController();
+      effectiveSignal = controller.signal;
+      if (signal.aborted) {
+        controller.abort();
+      } else {
+        const onOuterAbort = () => controller.abort();
+        signal.addEventListener("abort", onOuterAbort, { once: true });
+        cleanupAbort = () => signal.removeEventListener("abort", onOuterAbort);
       }
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
     }
-    streamBody(response);
-    return response;
+
+    try {
+      // Recomputed per attempt (sync or async): a body factory is how filters,
+      // signed payloads or instance ids change without rebuilding the client.
+      const body = await resolveBodyOption(this.options.body);
+      const init: RequestInit = {
+        method,
+        headers: await this.headers(resumeId),
+        body: method === "GET" || body === undefined ? undefined : serializeBody(body),
+        signal: effectiveSignal,
+        cache: "no-store",
+        credentials: this.options.credentials ?? "same-origin",
+      };
+
+      const response = fetchImpl
+        ? await fetchImpl(this.options.url, init)
+        : await fetch(this.options.url, init);
+
+      if (!response.ok) {
+        throw new SSEError(`SSE request failed: HTTP ${response.status}`, {
+          kind: "http",
+          status: response.status,
+          retryable: isRetryableStatus(response.status),
+          // A 429/503 usually knows better than the backoff curve when to come back.
+          retryAfter: parseRetryAfter(response.headers.get("retry-after")),
+        });
+      }
+      if (this.options.strictContentType !== false) {
+        const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+        if (!contentType.startsWith(EVENT_STREAM_CONTENT_TYPE)) {
+          // Two usual causes: a gateway/auth page returned HTML, or the backend
+          // did not declare produces.
+          throw new SSEError(
+            `SSE response content-type is not ${EVENT_STREAM_CONTENT_TYPE} (got "${contentType || "(empty)"}")`,
+            { kind: "protocol", status: response.status, retryable: false },
+          );
+        }
+      }
+      streamBody(response);
+      return response;
+    } catch (error) {
+      if (timedOut && !signal.aborted) {
+        throw new SSEError(`SSE connect timeout after ${timeoutMs}ms`, {
+          kind: "timeout",
+          retryable: true,
+          cause: error,
+        });
+      }
+      throw error;
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      cleanupAbort?.();
+    }
   }
 
   private async headers(resumeId: () => string): Promise<Headers> {
@@ -129,9 +167,29 @@ export async function discardBody(response: Response): Promise<void> {
   }
 }
 
-/** Resolve a body factory; static values pass through untouched. */
+/** Resolve a body factory (sync or async); static values pass through untouched. */
 export function resolveBodyOption(body: unknown): unknown {
   return typeof body === "function" ? (body as () => unknown)() : body;
+}
+
+/**
+ * Resolve a body option synchronously for key derivation (`deriveResumeKey`, `deriveShareKey`).
+ * If a factory returns a Promise, attach a no-op rejection handler and fall back to `undefined`
+ * so async body factories never cause unhandled rejections during synchronous key calculation.
+ */
+export function resolveBodyOptionSync(body: unknown): unknown {
+  if (typeof body === "function" && body.constructor?.name === "AsyncFunction") {
+    return undefined;
+  }
+  const value = resolveBodyOption(body);
+  if (value && (typeof value === "object" || typeof value === "function") && "then" in value) {
+    const thenable = value as PromiseLike<unknown>;
+    if (typeof thenable.then === "function") {
+      void Promise.resolve(thenable).catch(() => undefined);
+      return undefined;
+    }
+  }
+  return value;
 }
 
 /** Strings / Blob / FormData pass through, everything else becomes JSON. */

@@ -1,6 +1,15 @@
 export { SSEClient } from "./client.js";
-export type { FetchLike, RetryContext, RetryPolicy, SSEClientOptions, SsePlugin } from "./client.js";
 export type {
+  BackpressurePolicy,
+  FetchLike,
+  RetryContext,
+  RetryPolicy,
+  SSEClientOptions,
+  SSEMessagesOptions,
+  SsePlugin,
+} from "./client.js";
+export type {
+  DedupeOptions,
   HookOptions,
   LimitOptions,
   RequestOptions,
@@ -28,6 +37,7 @@ export { createSSEMessageStream } from "./stream.js";
 export type { SSEMessageStreamOptions } from "./stream.js";
 
 export { jsonParse } from "./decode.js";
+export { presets } from "./presets.js";
 
 export { deriveResumeKey, RESUME_KEY_PREFIX } from "./resume.js";
 export type { ResumeStorage } from "./resume.js";
